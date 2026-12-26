@@ -1,5 +1,5 @@
 # Portable Linux SSD Builder (Auto Mode)
-
+**RECOMMENDED OS: CACHY OS**
 A distributable Windows tool that turns an external SSD or USB drive into a **plug-and-play portable Linux drive** — without touching your internal Windows drive.
 
 ## What Is Going to Happen?
