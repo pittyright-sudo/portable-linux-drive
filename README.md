@@ -21,47 +21,58 @@ A distributable Windows tool that turns an external SSD or USB drive into a **pl
 - **Zero-prompt fix + auto-shutdown**: `portable-fix.sh -y` applies all portability fixes with no prompts and powers off the VM automatically.
 - **Auto-detects VM shutdown**, removes the temporary VM, deletes temp files, brings your SSD back online in Windows, and prints the final layout.
 
-Step-by-Step Guide
-Download this folder (click Code → Download ZIP, then right-click the ZIP → Extract All).
-Plug in your USB drive.
-Start the tool: Double-click Make-Portable-Linux.bat and click Yes when Windows asks for Administrator permission.
-Pick your USB drive: Type the number next to your USB drive and press Enter.
-Pick your Linux file: Select the .iso file you downloaded in the file window and click Open.
-Confirm: Double-check that the right USB drive is shown, type ERASE (all caps), and press Enter.
-If your PC needs a built-in Windows feature enabled, the tool will ask to restart once. Approve it — it automatically reopens and continues after you log back in.
-Wait for setup: The tool automatically installs VirtualBox (if you don't already have it) and opens a new window running Linux.
-Install Linux in the new window:
-Click the Install button on the Linux screen.
-Follow the normal prompts (language, timezone, your name, and password).
-When asked where to install, choose Erase disk. Only one disk is shown (VBOX HARDDISK) — that's your USB drive.
-Tip: Keep the default filesystem (btrfs or ext4) and leave LVM and Encryption off so the automatic finish works smoothly.
-When installation finishes, uncheck "Restart now" and shut down that Linux window (Power menu → Shut Down).
-Wait 1–2 minutes: Leave the PowerShell window open! Once the Linux window closes, the tool automatically makes the drive bootable on any PC, cleans everything up, and prints ALL DONE!.
+## What You Need
+- A **Windows 10 or 11** PC with an internet connection
+- An **external USB SSD** or fast USB drive (**32 GB or larger**)
+  > [!CAUTION]
+  > **Everything currently on the USB drive you pick will be permanently erased.** Back up anything important first.
+- A Linux installer file ending in **`.iso`** (for example: [Ubuntu](https://ubuntu.com/download/desktop), [Linux Mint](https://linuxmint.com/download.php), [CachyOS](https://cachyos.org/download/), or [Nobara](https://nobaraproject.org/download-nobara/))
 
-IMPORTANT
+---
 
-If Windows ever pops up a message saying "You need to format the disk before you can use it", always click Cancel. Windows simply can't read Linux files—your drive is fine.
+## Step-by-Step Guide
 
-How to Boot Into Your Portable Linux Drive
-Plug the USB drive into any computer (use a fast USB 3 port — usually blue, red, or USB-C).
-Turn on or restart the computer, and repeatedly tap the Boot Menu key right as the screen turns on:
-PC / Motherboard Brand	Boot Menu Key
-Dell, Lenovo, Gigabyte	F12
-MSI, ASRock	F11
-HP	F9
-ASUS	F8
-Pick your USB drive from the list and press Enter — Linux starts right up!
-Want Windows back? Just restart normally without tapping the boot key (or unplug the USB drive).
+1. **Download this folder** (click **Code → Download ZIP**, then right-click the ZIP → **Extract All**).
+2. **Plug in your USB drive.**
+3. **Start the tool:** Double-click **`Make-Portable-Linux.bat`** and click **Yes** when Windows asks for Administrator permission.
+4. **Pick your USB drive:** Type the number next to your USB drive and press **Enter**.
+5. **Pick your Linux file:** Select the `.iso` file you downloaded in the file window and click **Open**.
+6. **Confirm:** Double-check that the right USB drive is shown, type **`ERASE`** (all caps), and press **Enter**.
+   - *If your PC needs a built-in Windows feature enabled, the tool will ask to restart once. Approve it — it automatically reopens and continues after you log back in.*
+7. **Wait for setup:** The tool automatically installs VirtualBox (if you don't already have it) and opens a new window running Linux.
+8. **Install Linux in the new window:**
+   - Click the **Install** button on the Linux screen.
+   - Follow the normal prompts (language, timezone, your name, and password).
+   - When asked where to install, choose **Erase disk**. Only one disk is shown (`VBOX HARDDISK`) — that's your USB drive.
+   - *Tip: Keep the default filesystem (`btrfs` or `ext4`) and leave **LVM** and **Encryption** off so the automatic finish works smoothly.*
+   - When installation finishes, **uncheck "Restart now"** and **shut down** that Linux window (Power menu → **Shut Down**).
+9. **Wait 1–2 minutes:** Leave the PowerShell window open! Once the Linux window closes, the tool automatically makes the drive bootable on any PC, cleans everything up, and prints **`ALL DONE!`**.
 
-TIP
+> [!IMPORTANT]
+> If Windows ever pops up a message saying *"You need to format the disk before you can use it"*, **always click Cancel.** Windows simply can't read Linux files—your drive is fine.
 
-Always Shut Down Linux properly before unplugging the USB drive.
-If a computer refuses to boot from the USB drive, open that PC's BIOS settings and disable Secure Boot.
+---
 
-## Additional Information
-- On some PCs you may need to disable **Secure Boot** in BIOS (or enroll keys with `sbctl`).
-- On an **NVIDIA** PC using CachyOS, run `sudo chwd -a` once after first boot.
-- Always click **Cancel** if Windows prompts to format the Linux partition.
+## How to Boot Into Your Portable Linux Drive
+
+1. Plug the USB drive into any computer (use a fast **USB 3** port — usually blue, red, or USB-C).
+2. Turn on or restart the computer, and **repeatedly tap the Boot Menu key** right as the screen turns on:
+
+| PC / Motherboard Brand | Boot Menu Key |
+| :--- | :---: |
+| Dell, Lenovo, Gigabyte | **F12** |
+| MSI, ASRock | **F11** |
+| HP | **F9** |
+| ASUS | **F8** |
+
+3. Pick your USB drive from the list and press **Enter** — Linux starts right up!
+4. **Want Windows back?** Just restart normally without tapping the boot key (or unplug the USB drive).
+
+> [!TIP]
+> - Always **Shut Down** Linux properly before unplugging the USB drive.
+> - If a computer refuses to boot from the USB drive, open that PC's BIOS settings and disable **Secure Boot**.
+
+---
 
 ## Files in This Folder
 - `Make-Portable-Linux.bat` — One-click elevated launcher
