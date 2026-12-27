@@ -5,25 +5,27 @@ A distributable Windows tool that turns an external SSD or USB drive into a **pl
 ## What Is Going to Happen?
 1. **Pick your drive & Linux file** — Select your removable USB/SSD drive from the list, then pick your Linux `.iso` file in the file picker.
 2. **One confirmation** — Type `ERASE` once to approve wiping that USB drive. Your main Windows drive is never touched or even visible to the installer.
-3. **Automatic setup** — The tool installs **VirtualBox** (if not already installed) and prepares a temporary virtual PC. If Windows needs a one-time restart first, it restarts and picks back up automatically.
+3. **Automatic setup** — The tool installs **VirtualBox** (if not already installed), sizes the VM to match your PC's available RAM and CPU cores, and prepares a temporary virtual PC. If Windows needs a one-time restart first, it restarts and picks back up automatically.
 4. **Install Linux** — A window opens with the normal Linux installer. Click through it and simply **shut down the VM** when it finishes.
 5. **Automatic portability fix (no terminal needed!)** — Right after the VM closes, a tiny headless Alpine rescue VM runs `portable-fix.sh -y` automatically (streaming live output in PowerShell), makes the drive boot on **any** PC, and powers itself off.
 6. **Automatic cleanup** — The tool deletes the temporary VMs, brings your drive back online, and tells you it's done. After that, just plug the drive into any PC, tap the boot menu key (`F11`/`F12`/`F9`/`F8`), and pick it.
 
 ## What's Automated?
 - **Explicit drive & ISO selection**: lists non-system drives (with `[USB]` drives sorted first, `[NOT-USB!]` / `[HAS WINDOWS!]` warnings, and serial number confirmation) and opens a Windows file picker for your `.iso` file.
+- **Adaptive VM resources**: checks your PC's total RAM, currently free RAM, and CPU cores so it works smoothly on both 4–8 GB laptops and 32 GB+ desktops.
+- **Removable USB flash drive support**: automatically pauses Windows automount (`mountvol /N` → guaranteed `mountvol /E` restore), mounts `/tmp` in RAM (`tmpfs`), and skips heavy extra driver downloads on slow thumb drives to prevent I/O errors.
 - **Automatic SHA256 verification**: if a `.sha256`, `.sha256sum`, or `SHA256SUMS` file sits next to your ISO, it verifies the download before wiping anything.
-- **Session logging**: saves a transcript to `%TEMP%\PortableLinuxBuilder\run.log` for easy troubleshooting.
+- **Session logging**: saves a transcript to `%TEMP%\PortableLinuxBuilder\run.log` (and Phase 2 output to `portfix-serial.log`) for easy troubleshooting.
 - **One safety confirmation**: type `ERASE` once to approve wiping the target drive.
 - **Auto-enables Windows Hypervisor Platform** if Hyper-V / Memory Integrity is active, **saves your selections**, and **auto-resumes after reboot** via `RunOnce`.
 - **Auto-installs VirtualBox** via `winget` if it isn't installed.
 - **Zero-terminal Phase 2 auto-fix**: after you shut down the installer VM, the tool downloads/caches **Alpine Linux `standard` (~380 MB)**, boots a **headless** rescue VM with a generated `localhost.apkovl.tar.gz` overlay, runs `portable-fix.sh -y` automatically, streams live output from COM1 to PowerShell, and powers itself off.
-- **Zero-prompt fix + auto-shutdown**: `portable-fix.sh -y` applies all portability fixes with no prompts and powers off the VM automatically.
-- **Auto-detects VM shutdown**, removes the temporary VM, deletes temp files, brings your SSD back online in Windows, and prints the final layout.
+- **Cross-distro portability**: supports Arch/CachyOS (`@`, `mkinitcpio`, `limine-mkinitcpio`, `systemd-boot`), Fedora/Nobara (`root` + separate `/boot`, `dracut`, `GRUB2`), and Ubuntu/Debian (`@rootfs`, `update-initramfs`, `GRUB`).
+- **Auto-detects VM shutdown**, removes the temporary VMs safely, cleans up temp files, brings your SSD back online in Windows, and prints the final layout.
 
 ## What You Need
 - A **Windows 10 or 11** PC with an internet connection
-- An **external USB SSD** or fast USB drive (**32 GB or larger**)
+- An **external USB SSD** or fast USB drive (**32 GB or larger**; a USB SSD is strongly recommended over a thumb drive for speed and reliability)
   > [!CAUTION]
   > **Everything currently on the USB drive you pick will be permanently erased.** Back up anything important first.
 - A Linux installer file ending in **`.iso`** (for example: [Ubuntu](https://ubuntu.com/download/desktop), [Linux Mint](https://linuxmint.com/download.php), [CachyOS](https://cachyos.org/download/), or [Nobara](https://nobaraproject.org/download-nobara/))
@@ -74,12 +76,19 @@ A distributable Windows tool that turns an external SSD or USB drive into a **pl
 
 ---
 
+## Useful Options & Testing
+- **Test safely without a real drive:** Double-click **`Test-Portable-Linux.bat`** (uses a temporary virtual `.vdi` disk and offers to test-boot it in a fresh UEFI VM with no ISO attached).
+- **Re-run just the Phase 2 portability fix (no reinstall):** `.\Make-Portable-Linux.ps1 -FixOnly`
+- **Skip extra driver downloads (faster on slow USB drives):** `.\Make-Portable-Linux.ps1 -SkipDrivers` *(auto-enabled for removable USB flash drives)*
+
 ## Files in This Folder
 - `Make-Portable-Linux.bat` — One-click elevated launcher
-- `Make-Portable-Linux.ps1` — Automated orchestrator (explicit drive/ISO selection, auto-elevation, RunOnce resume, auto-cleanup, `-TestMode`)
-- `portable-fix.sh` — Zero-prompt (`-y`) portability script (Arch/CachyOS, Debian/Ubuntu, Fedora)
+- `Make-Portable-Linux.ps1` — Automated orchestrator v1.5 (explicit drive/ISO selection, adaptive VM resources, auto-elevation, RunOnce resume, headless Phase 2, `-TestMode`, `-FixOnly`, `-SkipDrivers`)
+- `portable-fix.sh` — Zero-prompt (`-y`) portability script (Arch/CachyOS, Debian/Ubuntu, Fedora/Nobara)
+- `Test-Portable-Linux.bat` — One-click safe test launcher (`-TestMode`)
+- `CHANGELOG.md` — Version history
+- `LICENSE` — MIT License
 - `README.md` — This guide
 
 <img width="1642" height="991" alt="image" src="https://github.com/user-attachments/assets/24f45820-e1ff-47d9-8b11-73ab481f9a7a" />
 <img width="1040" height="607" alt="image" src="https://github.com/user-attachments/assets/96f85a22-9d75-49d2-803d-23f8e7677627" />
-

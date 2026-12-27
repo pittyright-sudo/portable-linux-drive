@@ -1,0 +1,7 @@
+*.iso
+*.vdi
+*.vmdk
+*.log
+*.zip
+resume.json
+fixiso/

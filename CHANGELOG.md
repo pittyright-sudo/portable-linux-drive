@@ -1,0 +1,8 @@
+## Changelog
+
+- **v1.5 (2026-12-27):** Added adaptive VM resource allocation (`Get-VmResources`), removable flash-drive support (`mountvol /N` fallback + guaranteed `mountvol /E` restore), `-FixOnly` (re-run Phase 2 without reinstalling), `--skip-drivers` / `-SkipDrivers` (auto-enabled for USB flash drives), `/tmp` on `tmpfs` RAM to prevent USB I/O crashes, `limine-mkinitcpio` & stale `db.lck` support, BitLocker info notice, cleaner `depmod`, `PORTFIX_FAIL` log tail, versioned banner, and refreshed beginner-friendly `README.md`.
+- **v1.4 (2026-12-25):** Fully automatic headless Phase 2 portability fix (Alpine Linux `standard`, `virtio_net`, auto `modloop`, live log stream); added Fedora/Nobara (`subvol=root` + `/boot`) and Ubuntu (`@rootfs`) support; fixed chroot `/dev` & DNS handling and stale VirtualBox disk locks.
+- **v1.3 (2026-12-24):** Added automatic SHA256 ISO checksum check, non-USB/Windows drive warnings + serial number display, session logging (`run.log`), `-TestMode` boot-verification VM, `.gitignore`, and MIT `LICENSE`.
+- **v1.2 (2026-12-23):** Added `-TestMode` (virtual `.vdi` testing), `Test-Portable-Linux.bat`, PowerShell self-elevation (UAC), and safer VM shutdown/lock cleanup.
+- **v1.1 (2026-12-23):** Added explicit drive & ISO selection, `RunOnce` auto-resume after Hypervisor Platform reboot, VirtualBox auto-install via `winget`, and a simple startup overview.
+- **v1.0 (2026-12-23):** Initial distributable package (`Make-Portable-Linux.bat`, `Make-Portable-Linux.ps1`, `portable-fix.sh`, `README.md`) for creating UEFI portable Linux SSDs from Windows without touching the internal drive.

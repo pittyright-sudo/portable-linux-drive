@@ -15,9 +15,12 @@
 
 param(
   [switch]$TestMode,
-  [int]$TestDiskSizeGB = 32
+  [int]$TestDiskSizeGB = 32,
+  [switch]$FixOnly,
+  [switch]$SkipDrivers
 )
 
+$AppVersion = '1.5'
 $ErrorActionPreference = 'Stop'
 $ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Launcher   = Join-Path $ScriptDir 'Make-Portable-Linux.bat'
@@ -44,10 +47,14 @@ $VbmPath     = 'C:\Program Files\Oracle\VirtualBox\VBoxManage.exe'
 function Write-Banner {
   Clear-Host
   Write-Host '================================================================' -ForegroundColor Cyan
-  Write-Host '         PORTABLE LINUX SSD BUILDER  (Auto Mode)                ' -ForegroundColor Cyan
+  Write-Host "         PORTABLE LINUX SSD BUILDER  v$AppVersion (Auto Mode)          " -ForegroundColor Cyan
   Write-Host '================================================================' -ForegroundColor Cyan
   if ($TestMode) {
     Write-Host "  [TEST MODE] Using a virtual ${TestDiskSizeGB} GB .vdi file. NO real drives touched!" -ForegroundColor Yellow
+    Write-Host '================================================================' -ForegroundColor Cyan
+  }
+  if ($FixOnly) {
+    Write-Host '  [FIX-ONLY MODE] Re-running headless Phase 2 portability fix only.' -ForegroundColor Yellow
     Write-Host '================================================================' -ForegroundColor Cyan
   }
   Write-Host ''
@@ -256,7 +263,7 @@ if [ ! -d "/lib/modules/$(uname -r)/kernel/fs/btrfs" ]; then
     mkdir -p /.modloop /lib/modules
     mount -o loop,ro "$MODLOOP" /.modloop 2>&1 || true
     mount --bind /.modloop/modules /lib/modules 2>&1 || true
-    depmod -a 2>&1 || true
+    depmod -a 2>/dev/null || true
   fi
 fi
 for m in btrfs ext4 xfs f2fs vfat fat nls_cp437 nls_iso8859_1 dm_crypt af_packet e1000 e1000e virtio_net; do
@@ -300,7 +307,7 @@ for try in 1 2 3; do
   sleep 3
 done
 echo "[..] Running portable-fix.sh -y..."
-if [ "$APK_OK" = "1" ] && [ -x /bin/bash ] && PORTFIX_NO_POWEROFF=1 /bin/bash /root/portable-fix.sh -y; then
+if [ "$APK_OK" = "1" ] && [ -x /bin/bash ] && PORTFIX_NO_POWEROFF=1 PORTFIX_SKIP_DRIVERS=$__SKIP_DRIVERS__ /bin/bash /root/portable-fix.sh -y; then
   echo "=== PORTFIX_DONE ==="
 else
   RC=$?
@@ -310,6 +317,8 @@ sync
 sleep 2
 poweroff -f
 '@ -replace "`r`n", "`n"
+  $skipFlag = if ($SkipDrivers) { '1' } else { '0' }
+  $bootScript = $bootScript.Replace('$__SKIP_DRIVERS__', $skipFlag)
 
   if (-not ('ApkovlWriter' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -429,6 +438,39 @@ function Select-IsoFile {
   return $null
 }
 
+function Get-VmResources {
+  $csInfo      = Get-CimInstance Win32_ComputerSystem
+  $osInfo      = Get-CimInstance Win32_OperatingSystem
+  $logicalCpus = [int]$env:NUMBER_OF_PROCESSORS
+  $totalMB     = [int][math]::Floor($csInfo.TotalPhysicalMemory / 1MB)
+  $freeMB      = [int][math]::Floor($osInfo.FreePhysicalMemory / 1KB)
+  $round256    = { param($v) [int]([math]::Floor($v / 256) * 256) }
+
+  # Installer / Verify VM
+  $rawRam = [math]::Min(8192, [math]::Min([math]::Floor($totalMB * 0.50), [math]::Floor($freeMB * 0.75)))
+  $ramMB  = [math]::Max(2048, (& $round256 $rawRam))
+  if ($totalMB -le 4096) { $ramMB = [math]::Min($ramMB, 2048) }
+  $cpus   = if ($logicalCpus -le 2) { 1 } else { [math]::Min(6, [math]::Max(2, [int][math]::Floor($logicalCpus / 2))) }
+  $vramMB = if ($totalMB -ge 7168) { 128 } else { 64 }
+
+  # Phase 2 (Headless Alpine Rescue VM, with /tmp on tmpfs)
+  $rawFixRam = [math]::Min(3072, [math]::Floor($freeMB * 0.50))
+  $fixRamMB  = [math]::Max(1024, (& $round256 $rawFixRam))
+  $fixCpus   = [math]::Min(2, $cpus)
+
+  return [pscustomobject]@{
+    TotalMB     = $totalMB
+    FreeMB      = $freeMB
+    LogicalCpus = $logicalCpus
+    RamMB       = $ramMB
+    Cpus        = $cpus
+    VramMB      = $vramMB
+    FixRamMB    = $fixRamMB
+    FixCpus     = $fixCpus
+    LowRam      = ($freeMB -lt 2560)
+  }
+}
+
 # ---------------- Main ----------------
 Write-Banner
 
@@ -441,6 +483,8 @@ if (-not $isAdmin) {
     $elevArgs += '-TestDiskSizeGB'
     $elevArgs += "$TestDiskSizeGB"
   }
+  if ($FixOnly) { $elevArgs += '-FixOnly' }
+  if ($SkipDrivers) { $elevArgs += '-SkipDrivers' }
   try {
     Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $elevArgs | Out-Null
     exit 0
@@ -540,29 +584,42 @@ if (-not $resuming) {
     Write-Ok "Selected: Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName)"
   }
 
-  # Step 2: ISO selection (always open the file picker for the user)
-  Write-Step 2 $totalSteps 'Select the Linux ISO file'
-  Write-Info 'Opening file picker (defaulting to Downloads)...'
-  $IsoPath = Select-IsoFile
-  if (-not $IsoPath) {
-    $manual = (Read-Host '  No file picked. Paste full ISO path (or press Enter to cancel)').Trim().Trim('"')
-    if (-not $manual -or -not (Test-Path $manual)) {
-      Write-Warn 'Cancelled - no ISO selected.'
+  # Step 2: ISO selection (skipped in -FixOnly)
+  if (-not $FixOnly) {
+    Write-Step 2 $totalSteps 'Select the Linux ISO file'
+    Write-Info 'Opening file picker (defaulting to Downloads)...'
+    $IsoPath = Select-IsoFile
+    if (-not $IsoPath) {
+      $manual = (Read-Host '  No file picked. Paste full ISO path (or press Enter to cancel)').Trim().Trim('"')
+      if (-not $manual -or -not (Test-Path $manual)) {
+        Write-Warn 'Cancelled - no ISO selected.'
+        exit 0
+      }
+      $IsoPath = $manual
+    }
+    Write-Ok "Selected ISO: $IsoPath"
+    if (-not (Test-IsoChecksum $IsoPath)) {
+      Write-Warn 'Cancelled due to ISO checksum mismatch.'
+      try { Stop-Transcript | Out-Null } catch {}
       exit 0
     }
-    $IsoPath = $manual
-  }
-  Write-Ok "Selected ISO: $IsoPath"
-  if (-not (Test-IsoChecksum $IsoPath)) {
-    Write-Warn 'Cancelled due to ISO checksum mismatch.'
-    try { Stop-Transcript | Out-Null } catch {}
-    exit 0
+  } else {
+    Write-Step 2 $totalSteps 'Select the Linux ISO file (skipped - FIX-ONLY mode)'
+    Write-Ok 'Skipping ISO selection and disk erase — will only re-run Phase 2.'
   }
 
-  # Single irreversible-action safety confirmation (skipped wipe warning in -TestMode)
+  # Pre-flight BitLocker notice on C: (informational only)
+  try {
+    $bl = (New-Object -ComObject Shell.Application).NameSpace('C:').Self.ExtendedProperty('System.Volume.BitLockerProtection')
+    if ($bl -eq 1) {
+      Write-Info 'Note: BitLocker is ON for C:. This does not affect Windows booting; Linux simply will not be able to read C: without your recovery key.'
+    }
+  } catch {}
+
+  # Single irreversible-action safety confirmation (skipped in -TestMode and -FixOnly)
   $TargetSizeGB = [math]::Round($TargetDisk.Size / 1GB, 1)
-  $IsoSizeGB    = [math]::Round((Get-Item $IsoPath).Length / 1GB, 2)
-  if (-not $TestMode) {
+  if (-not $TestMode -and -not $FixOnly) {
+    $IsoSizeGB = [math]::Round((Get-Item $IsoPath).Length / 1GB, 2)
     $serial = if ($TargetDisk.SerialNumber) { $TargetDisk.SerialNumber.Trim() } else { 'N/A' }
     Write-Host ''
     Write-Host '  ===================== ONE-TIME CONFIRMATION ===================' -ForegroundColor Red
@@ -584,12 +641,28 @@ if (-not $resuming) {
       try { Stop-Transcript | Out-Null } catch {}
       exit 0
     }
-  } else {
+  } elseif ($TestMode) {
     Write-Ok "TEST MODE: Skipping ERASE prompt (using virtual $TestDiskSizeGB GB .vdi)."
+  } else {
+    Write-Ok "FIX-ONLY: Disk $($TargetDisk.Number) will NOT be erased; only Phase 2 will run."
   }
 }
 
 $TargetSizeGB = [math]::Round($TargetDisk.Size / 1GB, 1)
+
+# Detect removable USB flash media (runs on both fresh and reboot-resumed runs)
+if (-not $TestMode -and $TargetDisk.Number -ge 0) {
+  try {
+    $dd = Get-CimInstance Win32_DiskDrive -Filter "Index=$($TargetDisk.Number)" -ErrorAction SilentlyContinue
+    if ($dd -and $dd.MediaType -match 'Removable') {
+      Write-Warn 'Detected a removable USB flash drive (slower than a USB SSD).'
+      if (-not $SkipDrivers) {
+        $SkipDrivers = $true
+        Write-Info 'Auto-enabling --skip-drivers to reduce writes and prevent flash-drive I/O errors.'
+      }
+    }
+  } catch {}
+}
 
 # Step 3: Virtualization & auto-enable WHP with RunOnce auto-resume
 Write-Step 3 $totalSteps 'Checking Windows virtualization'
@@ -607,13 +680,15 @@ if ($cs.HypervisorPresent) {
   if ($whp -ne 'Enabled') {
     Write-Info 'Enabling Windows Hypervisor Platform automatically...'
     Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart | Out-Null
-    if (-not $TestMode) {
+    if (-not $TestMode -and -not $FixOnly) {
       Save-ResumeState -disk $TargetDisk -isoPath $IsoPath
       Write-Ok 'Windows Hypervisor Platform enabled. Auto-resume scheduled for next login.'
       Write-Host ''
       Write-Host '  A one-time restart is required. This script will AUTO-START after login!' -ForegroundColor Cyan
-    } else {
+    } elseif ($TestMode) {
       Write-Ok 'Windows Hypervisor Platform enabled. Restart, then re-run with -TestMode.'
+    } else {
+      Write-Ok 'Windows Hypervisor Platform enabled. Restart, then re-run with -FixOnly.'
     }
     $rb = (Read-Host '  Restart now? [Y/n]').Trim()
     if ($rb -eq '' -or $rb -match '^(y|yes)$') {
@@ -668,15 +743,22 @@ Write-Ok 'Helper ISO (portfix.iso + localhost.apkovl.tar.gz) created.'
 $hasAlpine = Get-AlpineVirtIso -destPath $AlpineIso
 
 if ($TestMode) {
-  $ErrorActionPreference = 'Continue'
-  & $VbmPath closemedium disk $TestVdi --delete 2>$null | Out-Null
-  $ErrorActionPreference = 'Stop'
-  if (Test-Path $TestVdi) { Remove-Item $TestVdi -Force }
-  $sizeMB = $TestDiskSizeGB * 1024
-  Write-Info "TEST MODE: Creating dynamic ${TestDiskSizeGB} GB virtual disk ($TestVdi)..."
-  & $VbmPath createmedium disk --filename $TestVdi --size $sizeMB --format VDI --variant Standard | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'Failed to create test VDI disk.' }
-  Write-Ok "Test VDI created ($TestVdi)."
+  if ($FixOnly) {
+    if (-not (Test-Path $TestVdi)) {
+      throw "TEST MODE + FIX-ONLY: Existing test disk not found at $TestVdi. Run -TestMode first."
+    }
+    Write-Ok "TEST MODE + FIX-ONLY: Reusing existing virtual disk ($TestVdi)."
+  } else {
+    $ErrorActionPreference = 'Continue'
+    & $VbmPath closemedium disk $TestVdi --delete 2>$null | Out-Null
+    $ErrorActionPreference = 'Stop'
+    if (Test-Path $TestVdi) { Remove-Item $TestVdi -Force }
+    $sizeMB = $TestDiskSizeGB * 1024
+    Write-Info "TEST MODE: Creating dynamic ${TestDiskSizeGB} GB virtual disk ($TestVdi)..."
+    & $VbmPath createmedium disk --filename $TestVdi --size $sizeMB --format VDI --variant Standard | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to create test VDI disk.' }
+    Write-Ok "Test VDI created ($TestVdi)."
+  }
   $verifyDisk = $null
 } else {
   $verifyDisk = Get-Disk -Number $TargetDisk.Number -ErrorAction Stop
@@ -684,26 +766,40 @@ if ($TestMode) {
     throw 'Target disk identity changed unexpectedly! Aborting for safety.'
   }
 
-  Write-Info "Wiping Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName))..."
-  if ($verifyDisk.IsOffline) { Set-Disk -Number $verifyDisk.Number -IsOffline $false }
-  if ($verifyDisk.PartitionStyle -ne 'RAW') {
-    Clear-Disk -Number $verifyDisk.Number -RemoveData -RemoveOEM -Confirm:$false
+  if ($FixOnly) {
+    Write-Info "FIX-ONLY: Keeping existing partitions on Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName))."
+  } else {
+    Write-Info "Wiping Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName))..."
+    if ($verifyDisk.IsOffline) { Set-Disk -Number $verifyDisk.Number -IsOffline $false }
+    if ($verifyDisk.PartitionStyle -ne 'RAW') {
+      Clear-Disk -Number $verifyDisk.Number -RemoveData -RemoveOEM -Confirm:$false
+    }
   }
   try {
     Set-Disk -Number $verifyDisk.Number -IsOffline $true -ErrorAction Stop
     $diskSetOffline = $true
-    Write-Ok "Disk $($verifyDisk.Number) wiped and set offline for exclusive VM access."
+    Write-Ok "Disk $($verifyDisk.Number) set offline for exclusive VM access."
   } catch {
     Write-Warn "Removable flash drive cannot be set offline in Windows ($($_.Exception.Message.Trim()))."
-    Write-Info 'Temporarily disabling Windows automount (mountvol /N) so Windows will not lock new partitions...'
+    Write-Info 'Temporarily disabling Windows automount (mountvol /N) — please do not plug/unplug other USB drives until Step 8 finishes.'
     & mountvol /N 2>$null | Out-Null
     $disabledAutomount = $true
-    Write-Ok "Disk $($verifyDisk.Number) wiped and ready for VM access (automount paused)."
+    Write-Ok "Disk $($verifyDisk.Number) ready for VM access (automount paused)."
   }
 }
 
 try {
-# Step 6: Create & launch UEFI VirtualBox VM + auto-watch for shutdown
+# Auto-detect VM shutdown helper (used by Steps 6, 7, and 8)
+function Get-VmState([string]$name) {
+  $info = & $VbmPath showvminfo $name --machinereadable 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $info) { return 'unknown' }
+  $line = $info | Where-Object { $_ -match '^VMState=' } | Select-Object -First 1
+  if ($line -match '^VMState="([^"]+)"') { return $Matches[1] }
+  return 'unknown'
+}
+
+# Step 6: Create & launch UEFI VirtualBox VM + auto-watch for shutdown (skipped in -FixOnly)
+if (-not $FixOnly) {
 Write-Step 6 $totalSteps 'Launching UEFI VirtualBox VM'
 $ErrorActionPreference = 'Continue'
 if ((& $VbmPath list vms) -match "`"$VmName`"") {
@@ -712,12 +808,16 @@ if ((& $VbmPath list vms) -match "`"$VmName`"") {
 $ErrorActionPreference = 'Stop'
 if (Test-Path $VmDir) { Remove-Item $VmDir -Recurse -Force }
 
-$ramMB = [math]::Min(8192, [math]::Max(4096, [math]::Floor(($cs.TotalPhysicalMemory / 1MB) / 4)))
-$cpus  = [math]::Min(6, [math]::Max(2, [int]$env:NUMBER_OF_PROCESSORS - 2))
+$res = Get-VmResources
+Write-Info "Host resources: $([math]::Round($res.TotalMB / 1024, 1)) GB RAM total, $([math]::Round($res.FreeMB / 1024, 1)) GB free, $($res.LogicalCpus) logical CPUs."
+if ($res.LowRam) {
+  Write-Warn "Low free RAM ($([math]::Round($res.FreeMB / 1024, 1)) GB free). Consider closing heavy apps or browser tabs for a smoother install."
+}
+Write-Info "Allocating installer VM: $($res.RamMB) MB RAM, $($res.Cpus) CPU(s), $($res.VramMB) MB VRAM."
 
 & $VbmPath createvm --name $VmName --ostype Linux_64 --register | Out-Null
-& $VbmPath modifyvm $VmName --firmware efi --memory $ramMB --cpus $cpus --ioapic on `
-  --graphicscontroller vmsvga --vram 128 --nic1 nat --audio-enabled off `
+& $VbmPath modifyvm $VmName --firmware efi --memory $($res.RamMB) --cpus $($res.Cpus) --ioapic on `
+  --graphicscontroller vmsvga --vram $($res.VramMB) --nic1 nat --audio-enabled off `
   --usb-xhci on --mouse usbtablet --boot1 dvd --boot2 disk --boot3 none --boot4 none | Out-Null
 if ($TestMode) {
   $diskMedium = $TestVdi
@@ -739,7 +839,7 @@ if ($TestMode) {
 
 & $VbmPath startvm $VmName --type gui | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Failed to start VirtualBox VM.' }
-Write-Ok "VM running ($ramMB MB RAM, $cpus CPUs, UEFI mode)."
+Write-Ok "VM running ($($res.RamMB) MB RAM, $($res.Cpus) CPU(s), $($res.VramMB) MB VRAM, UEFI mode)."
 
 Write-Host ''
 Write-Host '================ PHASE 1: INSTALL LINUX IN THE VM ================' -ForegroundColor Cyan
@@ -757,17 +857,8 @@ Write-Host '==================================================================' 
 Write-Host ''
 Write-Info 'Watching installer VM... Phase 2 starts automatically when it shuts down.'
 
-# Auto-detect VM shutdown via VMState
 $ErrorActionPreference = 'Continue'
 Start-Sleep -Seconds 5
-function Get-VmState([string]$name) {
-  $info = & $VbmPath showvminfo $name --machinereadable 2>$null
-  if ($LASTEXITCODE -ne 0 -or -not $info) { return 'unknown' }
-  $line = $info | Where-Object { $_ -match '^VMState=' } | Select-Object -First 1
-  if ($line -match '^VMState="([^"]+)"') { return $Matches[1] }
-  return 'unknown'
-}
-
 while ($true) {
   $state = Get-VmState $VmName
   if ($state -in @('poweroff', 'aborted', 'saved', 'unknown')) { break }
@@ -776,6 +867,10 @@ while ($true) {
 Write-Ok "Installer VM closed (state: $state)! Waiting for VirtualBox to release locks..."
 Start-Sleep -Seconds 2
 [void](Remove-VmSafely -name $VmName -dir $VmDir -DetachPort0)
+} else {
+  Write-Step 6 $totalSteps 'Launching UEFI VirtualBox VM (skipped - FIX-ONLY mode)'
+  Write-Ok 'Proceeding directly to headless Phase 2 portability fix.'
+}
 
 # Step 7: Phase 2 - 100% automatic headless portability fix via Alpine rescue VM
 Write-Step 7 $totalSteps 'Applying portability fix automatically (headless)'
@@ -784,9 +879,11 @@ if ($hasAlpine) {
   if (Test-Path $SerialLog) { Remove-Item $SerialLog -Force -ErrorAction SilentlyContinue }
   [void](Remove-VmSafely -name $FixVmName -dir $FixVmDir -DetachPort0)
 
+  $fixRes = Get-VmResources
+  Write-Info "Allocating Phase 2 rescue VM: $($fixRes.FixRamMB) MB RAM, $($fixRes.FixCpus) CPU(s) ($([math]::Round($fixRes.FreeMB / 1024, 1)) GB free on host)."
   $fixDisk = if ($TestMode) { $TestVdi } else { "$FixVmDir\ssd-raw.vmdk" }
   & $VbmPath createvm --name $FixVmName --ostype Linux_64 --register | Out-Null
-  & $VbmPath modifyvm $FixVmName --firmware efi --memory 2048 --cpus 2 --ioapic on `
+  & $VbmPath modifyvm $FixVmName --firmware efi --memory $($fixRes.FixRamMB) --cpus $($fixRes.FixCpus) --ioapic on `
     --graphicscontroller vmsvga --vram 16 --nic1 nat --nictype1 virtio --audio-enabled off `
     --boot1 dvd --boot2 none --boot3 none --boot4 none `
     --uart1 0x3F8 4 --uartmode1 file $SerialLog | Out-Null
@@ -845,7 +942,9 @@ if ($hasAlpine) {
         Write-Ok 'Portability fix completed automatically!'
       } else {
         Write-Host ''
-        Write-Warn "Portability fix did not report PORTFIX_DONE. Inspect log: $SerialLog"
+        Write-Warn "Portability fix did not report PORTFIX_DONE. Full log: $SerialLog"
+        Write-Host '  --- Last 20 lines of portfix-serial.log ---' -ForegroundColor DarkYellow
+        Get-Content $SerialLog -Tail 20 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
       }
     }
   } else {
@@ -876,11 +975,11 @@ if ($TestMode) {
   if (($bootVerify -eq '' -or $bootVerify -match '^(y|yes)$') -and (Test-Path $TestVdi)) {
     $ErrorActionPreference = 'Continue'
     [void](Remove-VmSafely -name $VerifyName -dir $VerifyDir -DetachPort0)
-    $ramMB = [math]::Min(8192, [math]::Max(4096, [math]::Floor(($cs.TotalPhysicalMemory / 1MB) / 4)))
-    $cpus  = [math]::Min(6, [math]::Max(2, [int]$env:NUMBER_OF_PROCESSORS - 2))
+    $verRes = Get-VmResources
+    Write-Info "Allocating boot-verification VM: $($verRes.RamMB) MB RAM, $($verRes.Cpus) CPU(s), $($verRes.VramMB) MB VRAM."
     & $VbmPath createvm --name $VerifyName --ostype Linux_64 --register | Out-Null
-    & $VbmPath modifyvm $VerifyName --firmware efi --memory $ramMB --cpus $cpus --ioapic on `
-      --graphicscontroller vmsvga --vram 128 --nic1 nat --audio-enabled off `
+    & $VbmPath modifyvm $VerifyName --firmware efi --memory $($verRes.RamMB) --cpus $($verRes.Cpus) --ioapic on `
+      --graphicscontroller vmsvga --vram $($verRes.VramMB) --nic1 nat --audio-enabled off `
       --usb-xhci on --mouse usbtablet --boot1 disk --boot2 none --boot3 none --boot4 none | Out-Null
     & $VbmPath storagectl $VerifyName --name SATA --add sata --controller IntelAhci --portcount 1 --hostiocache on | Out-Null
     & $VbmPath storageattach $VerifyName --storagectl SATA --port 0 --device 0 --type hdd --medium $TestVdi | Out-Null

@@ -4,18 +4,21 @@
 #     sudo mkdir -p /tmp/pf && sudo mount -L PORTFIX /tmp/pf && sudo bash /tmp/pf/portable-fix.sh -y
 #
 # Options:
-#   -y, --yes    Skip confirmation prompt (fully automatic)
-#   /dev/sdX     Optional explicit target disk path
+#   -y, --yes       Skip confirmation prompt (fully automatic)
+#   --skip-drivers  Skip downloading/installing extra GPU/ucode packages (faster on slow USB drives)
+#   /dev/sdX        Optional explicit target disk path
 
 set -euo pipefail
 [[ $EUID -eq 0 ]] || exec sudo bash "$0" "$@"
 
 ASSUME_YES=0
+SKIP_DRIVERS="${PORTFIX_SKIP_DRIVERS:-0}"
 TARGET_ARG=""
 for arg in "$@"; do
   case "$arg" in
-    -y|--yes) ASSUME_YES=1 ;;
-    /dev/*)   TARGET_ARG="$arg" ;;
+    -y|--yes)       ASSUME_YES=1 ;;
+    --skip-drivers) SKIP_DRIVERS=1 ;;
+    /dev/*)         TARGET_ARG="$arg" ;;
   esac
 done
 
@@ -153,6 +156,7 @@ mount --rbind /dev "$MNT/dev"
 mount -t devpts devpts "$MNT/dev/pts" 2>/dev/null || true
 mount -t tmpfs tmpfs "$MNT/dev/shm" 2>/dev/null || true
 mount -t tmpfs tmpfs "$MNT/run" 2>/dev/null || true
+mount -t tmpfs tmpfs "$MNT/tmp" 2>/dev/null || true
 [[ -e "$MNT/dev/fd" ]]     || ln -sf /proc/self/fd   "$MNT/dev/fd"     2>/dev/null || true
 [[ -e "$MNT/dev/stdin" ]]  || ln -sf /proc/self/fd/0 "$MNT/dev/stdin"  2>/dev/null || true
 [[ -e "$MNT/dev/stdout" ]] || ln -sf /proc/self/fd/1 "$MNT/dev/stdout" 2>/dev/null || true
@@ -171,36 +175,10 @@ if [[ -s /etc/resolv.conf ]]; then
 fi
 
 # ---------- 4. Apply portability fixes inside chroot ----------
-chroot "$MNT" env ESP="$espmp" bash -s <<'CHROOT'
+chroot "$MNT" env ESP="$espmp" SKIP_DRIVERS="$SKIP_DRIVERS" bash -s <<'CHROOT'
 set -e
 
-echo "== [1/3] Removing VM-only tools & adding common hardware drivers (best effort) =="
-if command -v pacman >/dev/null; then
-  vmpkgs=$(pacman -Qq virtualbox-guest-utils virtualbox-guest-utils-nox qemu-guest-agent spice-vdagent open-vm-tools xf86-video-vmware 2>/dev/null || true)
-  if [[ -n "$vmpkgs" ]]; then
-    pacman -Rns --noconfirm $vmpkgs || true
-  else
-    echo "  No VM-only packages found."
-  fi
-  pkgs="vulkan-radeon vulkan-intel intel-media-driver amd-ucode intel-ucode linux-firmware"
-  pacman -Q mesa-git >/dev/null 2>&1 || pkgs="mesa $pkgs"
-  pacman -Sy --needed --noconfirm $pkgs \
-    || echo "  WARNING: Could not install all driver packages (offline?). Run driver setup after first real boot."
-  if grep -q '^\[multilib\]' /etc/pacman.conf 2>/dev/null; then
-    l32pkgs="lib32-vulkan-radeon lib32-vulkan-intel"
-    pacman -Q lib32-mesa-git >/dev/null 2>&1 || l32pkgs="lib32-mesa $l32pkgs"
-    pacman -S --needed --noconfirm $l32pkgs || true
-  fi
-elif command -v apt-get >/dev/null; then
-  echo "  Detected Debian/Ubuntu family (generic drivers are normally already included)."
-  apt-get update -qq || true
-  apt-get purge -y virtualbox-guest-utils virtualbox-guest-x11 open-vm-tools spice-vdagent 2>/dev/null || true
-elif command -v dnf >/dev/null; then
-  echo "  Detected Fedora/RHEL family (generic drivers are normally already included)."
-  dnf remove -y virtualbox-guest-additions open-vm-tools spice-vdagent 2>/dev/null || true
-fi
-
-echo "== [2/3] Making initramfs hardware-independent =="
+echo "== [1/3] Configuring hardware-independent initramfs =="
 if command -v mkinitcpio >/dev/null && [[ -f /etc/mkinitcpio.conf ]]; then
   for f in /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf; do
     [[ -f "$f" ]] || continue
@@ -209,23 +187,70 @@ if command -v mkinitcpio >/dev/null && [[ -f /etc/mkinitcpio.conf ]]; then
       echo "  Removed 'autodetect' from HOOKS in $f"
     fi
   done
-  mkinitcpio -P
 elif command -v dracut >/dev/null; then
   mkdir -p /etc/dracut.conf.d
   echo 'hostonly="no"' > /etc/dracut.conf.d/90-portable.conf
   echo "  Set hostonly=no in /etc/dracut.conf.d/90-portable.conf"
-  if command -v dracut-rebuild >/dev/null; then
-    dracut-rebuild
-  else
-    dracut --regenerate-all --force
-  fi
 elif command -v update-initramfs >/dev/null; then
   if [[ -f /etc/initramfs-tools/initramfs.conf ]]; then
     sed -i -E 's/^MODULES=.*/MODULES=most/' /etc/initramfs-tools/initramfs.conf
+    echo "  Set MODULES=most in /etc/initramfs-tools/initramfs.conf"
   fi
-  update-initramfs -u -k all
 else
-  echo "  WARNING: Unknown initramfs tool - skipped."
+  echo "  WARNING: Unknown initramfs tool - skipped config."
+fi
+
+echo "== [2/3] Removing VM-only tools, adding common hardware drivers & rebuilding initramfs =="
+if command -v pacman >/dev/null; then
+  rm -f /var/lib/pacman/db.lck
+  vmpkgs=$(pacman -Qq virtualbox-guest-utils virtualbox-guest-utils-nox qemu-guest-agent spice-vdagent open-vm-tools xf86-video-vmware 2>/dev/null || true)
+  if [[ -n "$vmpkgs" ]]; then
+    pacman -Rns --noconfirm $vmpkgs || true
+  else
+    echo "  No VM-only packages found."
+  fi
+  if [[ "$SKIP_DRIVERS" == "1" ]]; then
+    echo "  Skipping extra driver downloads (--skip-drivers / slow USB flash drive mode)."
+  else
+    pkgs="vulkan-radeon vulkan-intel intel-media-driver amd-ucode intel-ucode linux-firmware"
+    pacman -Q mesa-git >/dev/null 2>&1 || pkgs="mesa $pkgs"
+    pacman -Sy --needed --noconfirm $pkgs \
+      || echo "  WARNING: Could not install all driver packages (offline?). Run driver setup after first real boot."
+    if grep -q '^\[multilib\]' /etc/pacman.conf 2>/dev/null; then
+      l32pkgs="lib32-vulkan-radeon lib32-vulkan-intel"
+      pacman -Q lib32-mesa-git >/dev/null 2>&1 || l32pkgs="lib32-mesa $l32pkgs"
+      pacman -S --needed --noconfirm $l32pkgs || true
+    fi
+  fi
+  if command -v limine-mkinitcpio >/dev/null; then
+    echo "  Rebuilding initramfs with limine-mkinitcpio..."
+    limine-mkinitcpio
+  elif command -v limine-update >/dev/null; then
+    echo "  Rebuilding initramfs with limine-update..."
+    limine-update
+  elif command -v mkinitcpio >/dev/null; then
+    echo "  Rebuilding initramfs with mkinitcpio -P..."
+    mkinitcpio -P
+  fi
+elif command -v apt-get >/dev/null; then
+  echo "  Detected Debian/Ubuntu family (generic drivers are normally already included)."
+  if [[ "$SKIP_DRIVERS" != "1" ]]; then
+    apt-get update -qq || true
+  fi
+  apt-get purge -y virtualbox-guest-utils virtualbox-guest-x11 open-vm-tools spice-vdagent 2>/dev/null || true
+  if command -v update-initramfs >/dev/null; then
+    update-initramfs -u -k all
+  fi
+elif command -v dnf >/dev/null; then
+  echo "  Detected Fedora/RHEL family (generic drivers are normally already included)."
+  dnf remove -y virtualbox-guest-additions open-vm-tools spice-vdagent 2>/dev/null || true
+  if command -v dracut >/dev/null; then
+    if command -v dracut-rebuild >/dev/null; then
+      dracut-rebuild
+    else
+      dracut --regenerate-all --force
+    fi
+  fi
 fi
 
 echo "== [3/3] Installing universal UEFI fallback loader \\EFI\\BOOT\\BOOTX64.EFI =="
