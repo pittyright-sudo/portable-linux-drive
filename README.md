@@ -36,7 +36,7 @@ Turn an external USB SSD or fast USB drive into a **plug-and-play portable Linux
 
 ---
 
-## Step-by-Step Guide
+## Step-by-Step Guide - Cachy OS recommended
 
 1. **Download this folder** (click **Code → Download ZIP**, then right-click the ZIP → **Extract All**).
 2. **Plug in your USB drive.**
@@ -79,10 +79,6 @@ Turn an external USB SSD or fast USB drive into a **plug-and-play portable Linux
 > - If a computer refuses to boot from the USB drive, open that PC's BIOS settings and disable **Secure Boot**.
 
 ---
-
-## Testing Without a Real Drive
-
-Want to try the tool safely before erasing a real drive? Double-click **`Test-Portable-Linux.bat`**. It uses a temporary virtual disk file instead of a real USB drive and lets you test-boot the finished result inside a fresh virtual machine.
 
 ## Booting Your Portable SSD
 - Power on and tap your PC's boot menu key:
