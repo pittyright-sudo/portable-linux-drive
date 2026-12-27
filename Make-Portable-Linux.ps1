@@ -645,6 +645,8 @@ if (-not (Test-Path $VbmPath)) {
 }
 
 # Step 5: Build helper ISO, fetch Alpine rescue ISO & prepare target disk
+$disabledAutomount = $false
+$diskSetOffline    = $false
 Write-Step 5 $totalSteps 'Preparing helper disc, Alpine rescue ISO, and target disk'
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 # Clean up any leftover temp VMs/DVD locks from a previous interrupted run
@@ -687,10 +689,20 @@ if ($TestMode) {
   if ($verifyDisk.PartitionStyle -ne 'RAW') {
     Clear-Disk -Number $verifyDisk.Number -RemoveData -RemoveOEM -Confirm:$false
   }
-  Set-Disk -Number $verifyDisk.Number -IsOffline $true
-  Write-Ok "Disk $($verifyDisk.Number) wiped and set offline for exclusive VM access."
+  try {
+    Set-Disk -Number $verifyDisk.Number -IsOffline $true -ErrorAction Stop
+    $diskSetOffline = $true
+    Write-Ok "Disk $($verifyDisk.Number) wiped and set offline for exclusive VM access."
+  } catch {
+    Write-Warn "Removable flash drive cannot be set offline in Windows ($($_.Exception.Message.Trim()))."
+    Write-Info 'Temporarily disabling Windows automount (mountvol /N) so Windows will not lock new partitions...'
+    & mountvol /N 2>$null | Out-Null
+    $disabledAutomount = $true
+    Write-Ok "Disk $($verifyDisk.Number) wiped and ready for VM access (automount paused)."
+  }
 }
 
+try {
 # Step 6: Create & launch UEFI VirtualBox VM + auto-watch for shutdown
 Write-Step 6 $totalSteps 'Launching UEFI VirtualBox VM'
 $ErrorActionPreference = 'Continue'
@@ -899,9 +911,15 @@ if ($TestMode) {
     Write-Ok "Kept $TestVdi for future boot checks."
   }
 } else {
+  if ($disabledAutomount) {
+    & mountvol /E 2>$null | Out-Null
+    $disabledAutomount = $false
+    Write-Ok 'Re-enabled Windows automount (mountvol /E).'
+  }
   $finalDisk = Get-Disk -Number $verifyDisk.Number -ErrorAction SilentlyContinue
   if ($finalDisk -and $finalDisk.IsOffline) {
     Set-Disk -Number $finalDisk.Number -IsOffline $false
+    $diskSetOffline = $false
     Write-Ok "Disk $($finalDisk.Number) is back online in Windows."
   }
 
@@ -917,6 +935,20 @@ if ($TestMode) {
   Write-Host '================================================================' -ForegroundColor Green
   Write-Host '  Boot menu keys: F11 (MSI/ASRock) | F12 (Dell/Lenovo/Gigabyte) | F9 (HP) | F8 (ASUS)' -ForegroundColor White
   Write-Host '  If Windows asks to "format the disk", always click Cancel.' -ForegroundColor Gray
+}
+} finally {
+  if ($disabledAutomount) {
+    & mountvol /E 2>$null | Out-Null
+    $disabledAutomount = $false
+    Write-Ok 'Re-enabled Windows automount (mountvol /E).'
+  }
+  if ($diskSetOffline -and (-not $TestMode) -and $verifyDisk) {
+    $restoreDisk = Get-Disk -Number $verifyDisk.Number -ErrorAction SilentlyContinue
+    if ($restoreDisk -and $restoreDisk.IsOffline) {
+      Set-Disk -Number $restoreDisk.Number -IsOffline $false -ErrorAction SilentlyContinue
+    }
+    $diskSetOffline = $false
+  }
 }
 try { Stop-Transcript | Out-Null } catch {}
 Write-Host ''
