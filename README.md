@@ -73,13 +73,7 @@ A distributable Windows tool that turns an external SSD or USB drive into a **pl
 
 ---
 
-## Booting Your Portable SSD
-- Power on and tap your PC's boot menu key:
-  - **F11**: MSI, ASRock
-  - **F12**: Dell, Lenovo, Gigabyte
-  - **F9**: HP
-  - **F8**: ASUS
-- Select your USB SSD.
+## Additional information
 - On some PCs you may need to disable **Secure Boot** in BIOS (or enroll keys with `sbctl`).
 - On an **NVIDIA** PC using CachyOS, run `sudo chwd -a` once after first boot.
 - Always click **Cancel** if Windows prompts to format the Linux partition.
