@@ -76,7 +76,6 @@ A distributable Windows tool that turns an external SSD or USB drive into a **pl
 
 ## Files in This Folder
 - `Make-Portable-Linux.bat` — One-click elevated launcher
-- `Test-Portable-Linux.bat` — One-click safe test launcher (uses a virtual `.vdi`, never touches real drives)
 - `Make-Portable-Linux.ps1` — Automated orchestrator (explicit drive/ISO selection, auto-elevation, RunOnce resume, auto-cleanup, `-TestMode`)
 - `portable-fix.sh` — Zero-prompt (`-y`) portability script (Arch/CachyOS, Debian/Ubuntu, Fedora)
 - `README.md` — This guide
