@@ -79,3 +79,7 @@ A distributable Windows tool that turns an external SSD or USB drive into a **pl
 - `Make-Portable-Linux.ps1` — Automated orchestrator (explicit drive/ISO selection, auto-elevation, RunOnce resume, auto-cleanup, `-TestMode`)
 - `portable-fix.sh` — Zero-prompt (`-y`) portability script (Arch/CachyOS, Debian/Ubuntu, Fedora)
 - `README.md` — This guide
+
+<img width="1642" height="991" alt="image" src="https://github.com/user-attachments/assets/24f45820-e1ff-47d9-8b11-73ab481f9a7a" />
+<img width="1040" height="607" alt="image" src="https://github.com/user-attachments/assets/96f85a22-9d75-49d2-803d-23f8e7677627" />
+
