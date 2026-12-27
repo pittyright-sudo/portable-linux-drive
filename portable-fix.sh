@@ -28,12 +28,15 @@ say() { echo -e "\n==> $*"; }
 # ---------- 1. Locate the target disk ----------
 disk="$TARGET_ARG"
 if [[ -z "$disk" ]]; then
-  mapfile -t cands < <(
+  esp_list="$(
     lsblk -lnpo NAME,PARTTYPE,PKNAME \
       | awk -v g="$ESP_GUID" 'tolower($2)==g {print $3}' \
       | sort -u \
       | grep -v '^/dev/sr' || true
-  )
+  )"
+  mapfile -t cands <<< "$esp_list"
+  # Remove empty entries if esp_list was empty
+  if [[ -z "$esp_list" ]]; then cands=(); fi
   (( ${#cands[@]} == 1 )) || die "Expected exactly one disk with an EFI partition, found: ${cands[*]:-none}. Run: bash $0 /dev/sdX"
   disk="${cands[0]}"
 fi
@@ -54,7 +57,9 @@ esp="$(lsblk -lnpo NAME,PARTTYPE "$disk" | awk -v g="$ESP_GUID" 'tolower($2)==g 
 [[ -n "$esp" ]] || die "No EFI System Partition found on $disk."
 
 root=""; rootsize=0; rootfs=""
+parts_out="$(lsblk -nbpPo NAME,FSTYPE,SIZE,TYPE "$disk")"
 while read -r line; do
+  [[ -z "$line" ]] && continue
   NAME=""; FSTYPE=""; SIZE=0; TYPE=""
   eval "$line"
   [[ "$TYPE" == part ]] || continue
@@ -65,12 +70,15 @@ while read -r line; do
   if (( SIZE > rootsize )); then
     root="$NAME"; rootsize="$SIZE"; rootfs="$FSTYPE"
   fi
-done < <(lsblk -nbpPo NAME,FSTYPE,SIZE,TYPE "$disk")
+done <<< "$parts_out"
 
 [[ -n "$root" ]] || die "No Linux root partition found on $disk."
 
 opened_luks=0
 if [[ "$rootfs" == crypto_LUKS ]]; then
+  if (( ASSUME_YES )); then
+    die "Encrypted LUKS root detected. Cannot auto-unlock headlessly; run portable-fix.sh interactively."
+  fi
   echo "Root partition is encrypted. Enter your disk passphrase:"
   cryptsetup open "$root" portableroot
   opened_luks=1
@@ -78,7 +86,11 @@ if [[ "$rootfs" == crypto_LUKS ]]; then
   rootfs="$(blkid -o value -s TYPE "$root")"
 fi
 
+resolv_bak=""
 cleanup() {
+  if [[ -n "$resolv_bak" && -e "$resolv_bak" ]]; then
+    mv -f "$resolv_bak" "$MNT/etc/resolv.conf" 2>/dev/null || true
+  fi
   umount -R "$MNT" 2>/dev/null || true
   if (( opened_luks )); then
     cryptsetup close portableroot 2>/dev/null || true
@@ -86,15 +98,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# ---------- 3. Mount root & EFI partition ----------
+# ---------- 3. Mount root, optional /boot, and EFI partition ----------
 mkdir -p "$MNT"
 if [[ "$rootfs" == btrfs ]]; then
   mkdir -p /tmp/btrtop
   mount -o subvolid=5 "$root" /tmp/btrtop
   sub=""
-  [[ -d /tmp/btrtop/@ ]] && sub="@"
+  for cand in @ root @rootfs; do
+    if [[ -d "/tmp/btrtop/$cand/etc" ]]; then
+      sub="$cand"
+      break
+    fi
+  done
   umount /tmp/btrtop
   if [[ -n "$sub" ]]; then
+    say "Detected btrfs root subvolume: $sub"
     mount -o subvol="$sub" "$root" "$MNT"
   else
     mount "$root" "$MNT"
@@ -105,22 +123,50 @@ fi
 
 [[ -f "$MNT/etc/fstab" ]] || die "Mounted $root, but /etc/fstab was not found."
 
+# Mount separate /boot partition if present (common on Fedora/Nobara)
+boot_spec="$(awk '$1 !~ /^#/ && $2=="/boot" {print $1; exit}' "$MNT/etc/fstab")"
+if [[ -n "$boot_spec" ]]; then
+  boot_dev=""
+  case "$boot_spec" in
+    UUID=*)     boot_dev="$(blkid -U "${boot_spec#UUID=}" 2>/dev/null || true)" ;;
+    LABEL=*)    boot_dev="$(blkid -L "${boot_spec#LABEL=}" 2>/dev/null || true)" ;;
+    PARTUUID=*) boot_dev="$(blkid -t "$boot_spec" -o device 2>/dev/null | head -n1 || true)" ;;
+    /dev/*)     boot_dev="$boot_spec" ;;
+  esac
+  if [[ -n "$boot_dev" && -b "$boot_dev" && "$boot_dev" != "$esp" ]]; then
+    mkdir -p "$MNT/boot"
+    mount "$boot_dev" "$MNT/boot"
+    say "Mounted separate /boot partition: $boot_dev"
+  fi
+fi
+
 espmp="$(awk '$1 !~ /^#/ && $3=="vfat" {print $2; exit}' "$MNT/etc/fstab")"
 espmp="${espmp:-/boot/efi}"
 mkdir -p "$MNT$espmp"
 mount "$esp" "$MNT$espmp"
 say "Mounted root=$root ($rootfs) and ESP=$esp at $espmp"
 
-# Bind pseudo-filesystems so chroot tools work across distros
-for d in dev dev/pts proc sys run; do
-  if [[ -d "$MNT/$d" ]]; then
-    mount --bind "/$d" "$MNT/$d"
-  fi
-done
+# Mount proper pseudo-filesystems (arch-chroot style) so mkinitcpio/dracut/grub work on all distros
+mount -t proc proc "$MNT/proc"
+mount -t sysfs sysfs "$MNT/sys"
+mount --rbind /dev "$MNT/dev"
+mount -t devpts devpts "$MNT/dev/pts" 2>/dev/null || true
+mount -t tmpfs tmpfs "$MNT/dev/shm" 2>/dev/null || true
+mount -t tmpfs tmpfs "$MNT/run" 2>/dev/null || true
+[[ -e "$MNT/dev/fd" ]]     || ln -sf /proc/self/fd   "$MNT/dev/fd"     2>/dev/null || true
+[[ -e "$MNT/dev/stdin" ]]  || ln -sf /proc/self/fd/0 "$MNT/dev/stdin"  2>/dev/null || true
+[[ -e "$MNT/dev/stdout" ]] || ln -sf /proc/self/fd/1 "$MNT/dev/stdout" 2>/dev/null || true
+[[ -e "$MNT/dev/stderr" ]] || ln -sf /proc/self/fd/2 "$MNT/dev/stderr" 2>/dev/null || true
+[[ -e "$MNT/etc/mtab" ]]   || ln -sf /proc/self/mounts "$MNT/etc/mtab" 2>/dev/null || true
 if [[ -d /sys/firmware/efi/efivars && -d "$MNT/sys/firmware/efi/efivars" ]]; then
-  mount --bind /sys/firmware/efi/efivars "$MNT/sys/firmware/efi/efivars" 2>/dev/null || true
+  mount -t efivarfs efivarfs "$MNT/sys/firmware/efi/efivars" 2>/dev/null || true
 fi
-if [[ ! -s "$MNT/etc/resolv.conf" && -s /etc/resolv.conf ]]; then
+# Temporarily supply host DNS inside chroot (restored on exit)
+if [[ -s /etc/resolv.conf ]]; then
+  if [[ -L "$MNT/etc/resolv.conf" || -e "$MNT/etc/resolv.conf" ]]; then
+    resolv_bak="$MNT/etc/.resolv.conf.portfix.bak"
+    mv -f "$MNT/etc/resolv.conf" "$resolv_bak" 2>/dev/null || resolv_bak=""
+  fi
   cp -L /etc/resolv.conf "$MNT/etc/resolv.conf" 2>/dev/null || true
 fi
 
@@ -136,10 +182,14 @@ if command -v pacman >/dev/null; then
   else
     echo "  No VM-only packages found."
   fi
-  pacman -Sy --needed --noconfirm mesa vulkan-radeon vulkan-intel intel-media-driver amd-ucode intel-ucode linux-firmware \
+  pkgs="vulkan-radeon vulkan-intel intel-media-driver amd-ucode intel-ucode linux-firmware"
+  pacman -Q mesa-git >/dev/null 2>&1 || pkgs="mesa $pkgs"
+  pacman -Sy --needed --noconfirm $pkgs \
     || echo "  WARNING: Could not install all driver packages (offline?). Run driver setup after first real boot."
   if grep -q '^\[multilib\]' /etc/pacman.conf 2>/dev/null; then
-    pacman -S --needed --noconfirm lib32-mesa lib32-vulkan-radeon lib32-vulkan-intel || true
+    l32pkgs="lib32-vulkan-radeon lib32-vulkan-intel"
+    pacman -Q lib32-mesa-git >/dev/null 2>&1 || l32pkgs="lib32-mesa $l32pkgs"
+    pacman -S --needed --noconfirm $l32pkgs || true
   fi
 elif command -v apt-get >/dev/null; then
   echo "  Detected Debian/Ubuntu family (generic drivers are normally already included)."
@@ -206,14 +256,20 @@ else
 fi
 
 ls -lh "$ESP/EFI/BOOT/"
+if [[ ! -s "$ESP/EFI/BOOT/BOOTX64.EFI" ]]; then
+  echo "  ERROR: $ESP/EFI/BOOT/BOOTX64.EFI is missing or empty!" >&2
+  exit 1
+fi
 CHROOT
 
 sync
 echo -e "\n================================================================="
 echo " DONE - This SSD is now portable and ready for any UEFI PC."
-echo " Powering off automatically in 5 seconds (Ctrl+C to cancel)..."
-echo "================================================================="
-if (( ASSUME_YES )); then
+if (( ASSUME_YES )) && [[ "${PORTFIX_NO_POWEROFF:-0}" != "1" ]]; then
+  echo " Powering off automatically in 5 seconds (Ctrl+C to cancel)..."
+  echo "================================================================="
   sleep 5
   poweroff
+else
+  echo "================================================================="
 fi

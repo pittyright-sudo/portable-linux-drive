@@ -3,27 +3,42 @@
   Highly automated, one-click builder that installs any Linux ISO onto an external SSD/USB drive
   as a plug-and-play, UEFI-bootable portable Linux system — without touching your internal drive.
   Features:
-    - Auto-detects single external drive and single ISO in Downloads or script folder
-    - Saves resume state & registers RunOnce if a reboot is needed to enable Windows Hypervisor Platform
+    - Lets you explicitly choose your removable/external drive and Linux ISO file
+    - Wrong-drive guardrails (shows model, serial, labels; warns on non-USB or Windows folders)
+    - Automatic SHA256 ISO checksum verification when a .sha256 / SHA256SUMS file is present
+    - Saves a session log (%TEMP%\PortableLinuxBuilder\run.log) for easy troubleshooting
+    - Auto-elevates via UAC, saves RunOnce resume state across Hypervisor Platform reboot
     - Auto-installs VirtualBox via winget if missing
-    - Auto-builds portfix.iso with a no-prompt (-y) portable-fix.sh that also auto-shuts down the VM
-    - Auto-detects VM shutdown and immediately cleans up, removes temp files, and brings the SSD online
+    - Phase 2: 100% automatic headless Alpine rescue VM runs portable-fix.sh -y (zero terminal/pasting!)
+    - Safe VM cleanup with lock-release retries + optional boot-verification VM in -TestMode
 #>
+
+param(
+  [switch]$TestMode,
+  [int]$TestDiskSizeGB = 32
+)
 
 $ErrorActionPreference = 'Stop'
 $ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Launcher   = Join-Path $ScriptDir 'Make-Portable-Linux.bat'
 $WorkDir    = Join-Path $env:TEMP 'PortableLinuxBuilder'
+$LogFile    = Join-Path $WorkDir 'run.log'
+$TestVdi    = Join-Path $WorkDir 'test-ssd.vdi'
 $ResumeFile = Join-Path $WorkDir 'resume.json'
-$FixSrcDir  = Join-Path $WorkDir 'fixiso'
-$FixIso     = Join-Path $WorkDir 'portfix.iso'
-$FixScript  = Join-Path $ScriptDir 'portable-fix.sh'
-$RunOnceKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
-$RunOnceVal = 'PortableLinuxBuilderResume'
-$VmName     = 'PortableLinux-Builder'
-$VmDir      = Join-Path $env:USERPROFILE "VirtualBox VMs\$VmName"
-$VbmPath    = 'C:\Program Files\Oracle\VirtualBox\VBoxManage.exe'
-$FixCmd     = 'sudo mkdir -p /tmp/pf && sudo mount -L PORTFIX /tmp/pf && sudo bash /tmp/pf/portable-fix.sh -y'
+$FixSrcDir   = Join-Path $WorkDir 'fixiso'
+$FixIso      = Join-Path $WorkDir 'portfix.iso'
+$AlpineIso   = Join-Path $WorkDir 'alpine-standard.iso'
+$SerialLog   = Join-Path $WorkDir 'portfix-serial.log'
+$FixScript   = Join-Path $ScriptDir 'portable-fix.sh'
+$RunOnceKey  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+$RunOnceVal  = 'PortableLinuxBuilderResume'
+$VmName      = 'PortableLinux-Builder'
+$FixVmName   = 'PortableLinux-Portfix'
+$VerifyName  = 'PortableLinux-Verify'
+$VmDir       = Join-Path $env:USERPROFILE "VirtualBox VMs\$VmName"
+$FixVmDir    = Join-Path $env:USERPROFILE "VirtualBox VMs\$FixVmName"
+$VerifyDir   = Join-Path $env:USERPROFILE "VirtualBox VMs\$VerifyName"
+$VbmPath     = 'C:\Program Files\Oracle\VirtualBox\VBoxManage.exe'
 
 # ---------------- UI Helpers ----------------
 function Write-Banner {
@@ -31,18 +46,22 @@ function Write-Banner {
   Write-Host '================================================================' -ForegroundColor Cyan
   Write-Host '         PORTABLE LINUX SSD BUILDER  (Auto Mode)                ' -ForegroundColor Cyan
   Write-Host '================================================================' -ForegroundColor Cyan
+  if ($TestMode) {
+    Write-Host "  [TEST MODE] Using a virtual ${TestDiskSizeGB} GB .vdi file. NO real drives touched!" -ForegroundColor Yellow
+    Write-Host '================================================================' -ForegroundColor Cyan
+  }
   Write-Host ''
   Write-Host '  What is going to happen:' -ForegroundColor White
-  Write-Host '   1. Pick your USB drive and Linux file (auto-detected if only 1).' -ForegroundColor Gray
+  Write-Host '   1. Pick your removable USB/SSD drive and Linux ISO file.' -ForegroundColor Gray
   Write-Host '   2. Confirm ONCE to erase that USB drive. Your PC drive is safe.' -ForegroundColor Gray
   Write-Host '   3. This tool installs VirtualBox (if needed) and sets up a' -ForegroundColor Gray
   Write-Host '      temporary virtual PC. If Windows needs a reboot, it will' -ForegroundColor Gray
   Write-Host '      auto-resume right after login.' -ForegroundColor Gray
-  Write-Host '   4. A Linux window opens: click through the normal installer.' -ForegroundColor Gray
-  Write-Host '      When it finishes, UNCHECK "Restart now".' -ForegroundColor Gray
-  Write-Host '   5. Paste one short command in the Linux terminal. It makes the' -ForegroundColor Gray
-  Write-Host '      drive work on ANY PC and shuts down the window for you.' -ForegroundColor Gray
-  Write-Host '   6. This tool cleans everything up and your drive is ready!' -ForegroundColor Gray
+  Write-Host '   4. A Linux window opens: click through the normal installer,' -ForegroundColor Gray
+  Write-Host '      then simply shut down the VM when finished.' -ForegroundColor Gray
+  Write-Host '   5. AUTOMATIC (headless, no terminal): this tool applies the' -ForegroundColor Gray
+  Write-Host '      portability fix so the drive boots on ANY PC.' -ForegroundColor Gray
+  Write-Host '   6. Cleanup runs automatically and your drive is ready!' -ForegroundColor Gray
   Write-Host '      To use it later: plug in, tap F11/F12 at startup, pick it.' -ForegroundColor Gray
   Write-Host ''
   Write-Host '================================================================' -ForegroundColor Cyan
@@ -56,6 +75,99 @@ function Write-Step([int]$num, [int]$total, [string]$msg) {
 function Write-Ok([string]$msg)   { Write-Host "  [OK] $msg" -ForegroundColor Green }
 function Write-Info([string]$msg) { Write-Host "  [..] $msg" -ForegroundColor Gray }
 function Write-Warn([string]$msg) { Write-Host "  [!]  $msg" -ForegroundColor Magenta }
+
+function Test-DiskHasWindows([int]$diskNumber) {
+  $letters = @(Get-Partition -DiskNumber $diskNumber -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | Select-Object -ExpandProperty DriveLetter)
+  foreach ($dl in $letters) {
+    if (Test-Path "${dl}:\Windows\System32") { return $true }
+  }
+  return $false
+}
+
+function Test-IsoChecksum([string]$isoPath) {
+  $dir  = Split-Path -Parent $isoPath
+  $leaf = Split-Path -Leaf $isoPath
+  $candidates = @(
+    "$isoPath.sha256",
+    "$isoPath.sha256sum",
+    (Join-Path $dir 'SHA256SUMS'),
+    (Join-Path $dir 'sha256sums.txt')
+  )
+  $sumFile = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not $sumFile) {
+    Write-Info 'No .sha256 / SHA256SUMS file found next to ISO (skipping checksum check).'
+    return $true
+  }
+
+  $expected = $null
+  foreach ($line in (Get-Content $sumFile -ErrorAction SilentlyContinue)) {
+    if ($line -match '^([0-9a-fA-F]{64})\s+[\*\s]*(.+)$') {
+      $hash = $Matches[1].ToLower()
+      $name = Split-Path -Leaf ($Matches[2].Trim())
+      if ($name -eq $leaf -or (Split-Path -Leaf $sumFile) -like "$leaf*") {
+        $expected = $hash
+        break
+      }
+    } elseif ($line -match '^\s*([0-9a-fA-F]{64})\s*$') {
+      $expected = $Matches[1].ToLower()
+      break
+    }
+  }
+  if (-not $expected) {
+    Write-Info "Found $(Split-Path -Leaf $sumFile), but no matching entry for $leaf (skipping)."
+    return $true
+  }
+
+  Write-Info "Verifying SHA256 checksum using $(Split-Path -Leaf $sumFile)..."
+  $actual = (Get-FileHash -Path $isoPath -Algorithm SHA256).Hash.ToLower()
+  if ($actual -eq $expected) {
+    Write-Ok "SHA256 verified! ($($actual.Substring(0,12))...)"
+    return $true
+  }
+
+  Write-Warn 'SHA256 MISMATCH! The ISO may be corrupted or incomplete.'
+  Write-Host "       Expected: $expected" -ForegroundColor Gray
+  Write-Host "       Actual  : $actual" -ForegroundColor Gray
+  $ans = (Read-Host '  Continue anyway? [y/N]').Trim()
+  return ($ans -match '^(y|yes)$')
+}
+
+function Remove-VmSafely([string]$name, [string]$dir, [switch]$DetachPort0) {
+  $oldPref = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $exists = (& $VbmPath list vms) -match "`"$name`""
+    if (-not $exists) { return $true }
+
+    if ($DetachPort0) {
+      $detached = $false
+      for ($i = 0; $i -lt 15; $i++) {
+        & $VbmPath storageattach $name --storagectl SATA --port 0 --device 0 --medium none 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { $detached = $true; break }
+        Start-Sleep -Seconds 1
+      }
+      if (-not $detached) {
+        Write-Warn "Could not detach disk from '$name' automatically (VM may still be locked)."
+      }
+    }
+
+    $unregOk = $false
+    for ($i = 0; $i -lt 15; $i++) {
+      & $VbmPath unregistervm $name --delete 2>$null | Out-Null
+      if ($LASTEXITCODE -eq 0) { $unregOk = $true; break }
+      Start-Sleep -Seconds 1
+    }
+    if ($unregOk) {
+      if (Test-Path $dir) { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+      Write-Ok "Removed temporary VM '$name'."
+    } else {
+      Write-Warn "VirtualBox still holds a lock on '$name'. Close VirtualBox and remove it manually."
+    }
+    return $unregOk
+  } finally {
+    $ErrorActionPreference = $oldPref
+  }
+}
 
 function Clear-ResumeState {
   Remove-Item $ResumeFile -Force -ErrorAction SilentlyContinue
@@ -75,13 +187,206 @@ function Save-ResumeState($disk, [string]$isoPath) {
   Set-ItemProperty -Path $RunOnceKey -Name $RunOnceVal -Value "`"$Launcher`""
 }
 
+function Get-AlpineVirtIso([string]$destPath) {
+  if ((Test-Path $destPath) -and ((Get-Item $destPath).Length -gt 100MB)) {
+    Write-Ok "Using cached Alpine rescue ISO ($destPath)."
+    return $true
+  }
+  $baseUrl = 'https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64'
+  Write-Info 'Fetching latest Alpine Linux rescue ISO metadata...'
+  try {
+    $yaml = Invoke-RestMethod -Uri "$baseUrl/latest-releases.yaml" -TimeoutSec 20
+    $file = $null
+    $sha  = $null
+    $inStd = $false
+    foreach ($line in ($yaml -split "`n")) {
+      if ($line -match '^\s*-\s*$') { $inStd = $false }
+      if ($line -match '^\s*flavor:\s*alpine-standard\s*$') { $inStd = $true }
+      if ($inStd -and $line -match '^\s*file:\s*(alpine-standard-[^\s]+\.iso)\s*$') { $file = $Matches[1] }
+      if ($inStd -and $line -match '^\s*sha256:\s*([0-9a-fA-F]{64})\s*$') { $sha = $Matches[1].ToLower() }
+      if ($inStd -and $file -and $sha) { break }
+    }
+    if (-not $file) { throw 'Could not find alpine-standard ISO entry in latest-releases.yaml.' }
+
+    $tmp = "$destPath.part"
+    Write-Info "Downloading $file (~380 MB, cached for future runs)..."
+    $ProgressPreference = 'SilentlyContinue'
+    Invoke-WebRequest -Uri "$baseUrl/$file" -OutFile $tmp -TimeoutSec 300
+    $ProgressPreference = 'Continue'
+
+    if ($sha) {
+      $actual = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLower()
+      if ($actual -ne $sha) {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        throw "Alpine ISO SHA256 mismatch! Expected $sha, got $actual."
+      }
+    }
+    Move-Item -Path $tmp -Destination $destPath -Force
+    Write-Ok "Downloaded and verified $file."
+    return $true
+  } catch {
+    Write-Warn "Could not download Alpine rescue ISO: $($_.Exception.Message)"
+    return $false
+  }
+}
+
 function Build-PortfixIso([string]$sourceScript, [string]$outIso) {
   if (Test-Path $FixSrcDir) { Remove-Item $FixSrcDir -Recurse -Force }
   New-Item -ItemType Directory -Path $FixSrcDir -Force | Out-Null
 
-  # Normalize to LF line endings so Linux bash runs cleanly
-  $content = [IO.File]::ReadAllText($sourceScript) -replace "`r`n", "`n"
-  [IO.File]::WriteAllText((Join-Path $FixSrcDir 'portable-fix.sh'), $content, (New-Object Text.UTF8Encoding $false))
+  # Normalize portable-fix.sh to LF line endings
+  $fixContent = [IO.File]::ReadAllText($sourceScript) -replace "`r`n", "`n"
+  [IO.File]::WriteAllText((Join-Path $FixSrcDir 'portable-fix.sh'), $fixContent, (New-Object Text.UTF8Encoding $false))
+
+  # Boot script executed automatically by Alpine OpenRC (local.d/portfix.start)
+  $bootScript = @'
+#!/bin/sh
+exec > /dev/ttyS0 2>&1
+echo "=== PORTFIX_START ==="
+echo "[..] Waiting for target disk..."
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  [ -b /dev/sda ] && break
+  sleep 1
+done
+echo "[..] Loading filesystem and network modules..."
+if [ ! -d "/lib/modules/$(uname -r)/kernel/fs/btrfs" ]; then
+  MODLOOP="$(find /media -maxdepth 3 -name 'modloop*' 2>/dev/null | head -n1)"
+  if [ -n "$MODLOOP" ]; then
+    echo "[..] Mounting modloop=$MODLOOP"
+    mkdir -p /.modloop /lib/modules
+    mount -o loop,ro "$MODLOOP" /.modloop 2>&1 || true
+    mount --bind /.modloop/modules /lib/modules 2>&1 || true
+    depmod -a 2>&1 || true
+  fi
+fi
+for m in btrfs ext4 xfs f2fs vfat fat nls_cp437 nls_iso8859_1 dm_crypt af_packet e1000 e1000e virtio_net; do
+  modprobe "$m" 2>/dev/null || true
+done
+echo "[..] Bringing up network..."
+NETIF=""
+for i in 1 2 3 4 5; do
+  NETIF="$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | head -n1)"
+  [ -n "$NETIF" ] && break
+  sleep 1
+done
+ip link set lo up 2>/dev/null || true
+if [ -n "$NETIF" ]; then
+  ip link set "$NETIF" up 2>/dev/null || true
+  udhcpc -i "$NETIF" -n -q -t 8 -T 3 2>&1 || true
+  if ! ip -4 addr show "$NETIF" 2>/dev/null | grep -q 'inet '; then
+    ip addr add 10.0.2.15/24 dev "$NETIF" 2>/dev/null || true
+    ip route add default via 10.0.2.2 2>/dev/null || true
+  fi
+else
+  echo "[..] WARNING: No network interface found! ls /sys/class/net: $(ls /sys/class/net 2>/dev/null | tr '\n' ' ')"
+fi
+if [ ! -s /etc/resolv.conf ] || ! grep -q '^nameserver ' /etc/resolv.conf 2>/dev/null; then
+  printf 'nameserver 10.0.2.3\nnameserver 1.1.1.1\n' > /etc/resolv.conf
+fi
+echo "[..] Network ($NETIF): $(ip -4 -o addr show "$NETIF" 2>/dev/null | awk '{print $4}' | tr '\n' ' ')DNS=$(awk '/^nameserver/{print $2}' /etc/resolv.conf | tr '\n' ',')"
+if ! grep -q 'dl-cdn.alpinelinux.org' /etc/apk/repositories 2>/dev/null; then
+  VER="$(cut -d. -f1,2 /etc/alpine-release 2>/dev/null || echo 'latest-stable')"
+  echo "https://dl-cdn.alpinelinux.org/alpine/v${VER}/main" >> /etc/apk/repositories
+  echo "https://dl-cdn.alpinelinux.org/alpine/v${VER}/community" >> /etc/apk/repositories
+fi
+echo "[..] Installing Alpine helper tools..."
+APK_OK=0
+for try in 1 2 3; do
+  if apk add --no-cache bash lsblk util-linux btrfs-progs e2fsprogs dosfstools xfsprogs 2>&1; then
+    APK_OK=1
+    break
+  fi
+  echo "[..] apk retry $try failed, waiting 3s..."
+  sleep 3
+done
+echo "[..] Running portable-fix.sh -y..."
+if [ "$APK_OK" = "1" ] && [ -x /bin/bash ] && PORTFIX_NO_POWEROFF=1 /bin/bash /root/portable-fix.sh -y; then
+  echo "=== PORTFIX_DONE ==="
+else
+  RC=$?
+  echo "=== PORTFIX_FAIL rc=$RC apk_ok=$APK_OK ==="
+fi
+sync
+sleep 2
+poweroff -f
+'@ -replace "`r`n", "`n"
+
+  if (-not ('ApkovlWriter' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+public static class ApkovlWriter {
+  static void WriteOctal(byte[] h, int off, int len, long val) {
+    string s = Convert.ToString(val, 8).PadLeft(len - 1, '0');
+    byte[] b = Encoding.ASCII.GetBytes(s);
+    Array.Copy(b, 0, h, off, Math.Min(b.Length, len - 1));
+    h[off + len - 1] = 0;
+  }
+  static byte[] MakeHeader(string name, long size, int mode, char type, string linkName) {
+    byte[] h = new byte[512];
+    byte[] nb = Encoding.UTF8.GetBytes(name);
+    Array.Copy(nb, 0, h, 0, Math.Min(nb.Length, 100));
+    WriteOctal(h, 100, 8, mode);
+    WriteOctal(h, 108, 8, 0);
+    WriteOctal(h, 116, 8, 0);
+    WriteOctal(h, 124, 12, size);
+    long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+    WriteOctal(h, 136, 12, now);
+    for (int i = 148; i < 156; i++) h[i] = (byte)' ';
+    h[156] = (byte)type;
+    if (!string.IsNullOrEmpty(linkName)) {
+      byte[] lb = Encoding.UTF8.GetBytes(linkName);
+      Array.Copy(lb, 0, h, 157, Math.Min(lb.Length, 100));
+    }
+    byte[] magic = Encoding.ASCII.GetBytes("ustar\0");
+    Array.Copy(magic, 0, h, 257, 6);
+    h[263] = (byte)'0'; h[264] = (byte)'0';
+    int sum = 0;
+    for (int i = 0; i < 512; i++) sum += h[i];
+    string cs = Convert.ToString(sum, 8).PadLeft(6, '0');
+    byte[] cb = Encoding.ASCII.GetBytes(cs);
+    Array.Copy(cb, 0, h, 148, 6);
+    h[154] = 0; h[155] = (byte)' ';
+    return h;
+  }
+  static void AddDir(Stream s, string path) {
+    byte[] h = MakeHeader(path.EndsWith("/") ? path : path + "/", 0, 493, '5', null);
+    s.Write(h, 0, 512);
+  }
+  static void AddFile(Stream s, string path, string content, int mode) {
+    byte[] data = new UTF8Encoding(false).GetBytes(content);
+    byte[] h = MakeHeader(path, data.Length, mode, '0', null);
+    s.Write(h, 0, 512);
+    s.Write(data, 0, data.Length);
+    int pad = (512 - (data.Length % 512)) % 512;
+    if (pad > 0) s.Write(new byte[pad], 0, pad);
+  }
+  static void AddSymlink(Stream s, string path, string target) {
+    byte[] h = MakeHeader(path, 0, 511, '2', target);
+    s.Write(h, 0, 512);
+  }
+  public static void Create(string outPath, string startScript, string fixScript) {
+    using (FileStream fs = File.Create(outPath))
+    using (GZipStream gz = new GZipStream(fs, CompressionMode.Compress)) {
+      AddDir(gz, "etc");
+      AddDir(gz, "etc/local.d");
+      AddDir(gz, "etc/runlevels");
+      AddDir(gz, "etc/runlevels/default");
+      AddDir(gz, "root");
+      AddFile(gz, "etc/local.d/portfix.start", startScript, 493); // 0755
+      AddFile(gz, "root/portable-fix.sh", fixScript, 493);       // 0755
+      AddSymlink(gz, "etc/runlevels/default/local", "/etc/init.d/local");
+      gz.Write(new byte[1024], 0, 1024);
+    }
+  }
+}
+'@
+  }
+
+  # Create Alpine overlay (discovered automatically as localhost.apkovl.tar.gz)
+  [ApkovlWriter]::Create((Join-Path $FixSrcDir 'localhost.apkovl.tar.gz'), $bootScript, $fixContent)
 
   if (-not ('IsoWriter' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -129,15 +434,30 @@ Write-Banner
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-  Write-Warn 'Please launch Make-Portable-Linux.bat (it requests Administrator permission).'
-  Read-Host 'Press Enter to exit'
-  exit 1
+  Write-Info 'Requesting Administrator privileges...'
+  $elevArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+  if ($TestMode) {
+    $elevArgs += '-TestMode'
+    $elevArgs += '-TestDiskSizeGB'
+    $elevArgs += "$TestDiskSizeGB"
+  }
+  try {
+    Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $elevArgs | Out-Null
+    exit 0
+  } catch {
+    Write-Warn 'Administrator permission was denied or cancelled.'
+    Read-Host 'Press Enter to exit'
+    exit 1
+  }
 }
 if (-not (Test-Path $FixScript)) {
   throw "Missing portable-fix.sh next to this script ($FixScript)."
 }
 
-$totalSteps = 7
+New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+try { Start-Transcript -Path $LogFile -Force | Out-Null } catch {}
+
+$totalSteps = 8
 $resuming   = $false
 $TargetDisk = $null
 $IsoPath    = $null
@@ -168,82 +488,104 @@ if (Test-Path $ResumeFile) {
   }
 }
 
-# Step 1: Target drive selection (auto-selects if only 1 candidate)
+# Step 1: Target drive selection (always let the user choose; skipped in -TestMode)
 if (-not $resuming) {
-  Write-Step 1 $totalSteps 'Detecting external SSD / USB drive'
-  $candidates = @(Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.OperationalStatus -ne 'Lost Communication' } | Sort-Object Number)
-  if ($candidates.Count -eq 0) {
-    Write-Warn 'No secondary drives detected. Plug in your external SSD/USB drive and re-run.'
-    Read-Host 'Press Enter to exit'
-    exit 1
-  }
-
-  for ($i = 0; $i -lt $candidates.Count; $i++) {
-    $d = $candidates[$i]
-    $sz = [math]::Round($d.Size / 1GB, 1)
-    $vols = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -or $_.FileSystemLabel })
-    $volInfo = ($vols | ForEach-Object {
-      $lbl = if ($_.FileSystemLabel) { $_.FileSystemLabel } else { 'No Label' }
-      $dl  = if ($_.DriveLetter) { "$($_.DriveLetter):" } else { 'no-letter' }
-      "$dl ($lbl)"
-    }) -join ', '
-    if (-not $volInfo) { $volInfo = $d.PartitionStyle }
-    Write-Host ("  [{0}] Disk {1} | {2} | {3} | {4} GB | {5}" -f ($i + 1), $d.Number, $d.FriendlyName, $d.BusType, $sz, $volInfo) -ForegroundColor White
-  }
-
-  if ($candidates.Count -eq 1) {
-    $TargetDisk = $candidates[0]
-    Write-Ok "Auto-selected the only external drive: Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName)"
+  if ($TestMode) {
+    Write-Step 1 $totalSteps 'Target drive (TEST MODE)'
+    $TargetDisk = [pscustomobject]@{
+      Number       = -1
+      FriendlyName = "Virtual Test Disk (test-ssd.vdi)"
+      BusType      = 'VDI'
+      Size         = [int64]$TestDiskSizeGB * 1GB
+    }
+    Write-Ok "TEST MODE: Will create a dynamic $TestDiskSizeGB GB virtual disk at:"
+    Write-Host "       $TestVdi" -ForegroundColor Gray
+    Write-Ok 'No physical drives will be erased or modified.'
   } else {
+    Write-Step 1 $totalSteps 'Select the target removable / external drive'
+    $candidates = @(Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem -and $_.OperationalStatus -ne 'Lost Communication' } | Sort-Object @{Expression={$_.BusType -ne 'USB'}}, Number)
+    if ($candidates.Count -eq 0) {
+      Write-Warn 'No removable or secondary drives detected. Plug in your external SSD/USB drive and re-run.'
+      Read-Host 'Press Enter to exit'
+      exit 1
+    }
+
+    Write-Host '  Internal Windows / boot drives are hidden for safety.' -ForegroundColor DarkGray
+    Write-Host ''
+    for ($i = 0; $i -lt $candidates.Count; $i++) {
+      $d = $candidates[$i]
+      $sz = [math]::Round($d.Size / 1GB, 1)
+      $vols = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -or $_.FileSystemLabel })
+      $volInfo = ($vols | ForEach-Object {
+        $lbl = if ($_.FileSystemLabel) { $_.FileSystemLabel } else { 'No Label' }
+        $dl  = if ($_.DriveLetter) { "$($_.DriveLetter):" } else { 'no-letter' }
+        "$dl ($lbl)"
+      }) -join ', '
+      if (-not $volInfo) { $volInfo = $d.PartitionStyle }
+      $flags = @()
+      if ($d.BusType -eq 'USB') { $flags += '[USB]' } else { $flags += '[NOT-USB!]' }
+      if (Test-DiskHasWindows $d.Number) { $flags += '[HAS WINDOWS!]' }
+      $flagStr = ($flags -join ' ') + ' '
+      $color = if ($flags -contains '[HAS WINDOWS!]') { 'Red' } elseif ($flags -contains '[NOT-USB!]') { 'Yellow' } else { 'White' }
+      Write-Host ("  [{0}] {1}Disk {2} | {3} | {4} | {5} GB | {6}" -f ($i + 1), $flagStr, $d.Number, $d.FriendlyName, $d.BusType, $sz, $volInfo) -ForegroundColor $color
+    }
+    Write-Host ''
+
     $choice = 0
     while ($choice -lt 1 -or $choice -gt $candidates.Count) {
-      $raw = Read-Host "  Enter drive number (1-$($candidates.Count))"
+      $raw = Read-Host "  Enter drive number to use (1-$($candidates.Count))"
       [void][int]::TryParse($raw, [ref]$choice)
     }
     $TargetDisk = $candidates[$choice - 1]
     Write-Ok "Selected: Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName)"
   }
 
-  # Step 2: ISO selection (auto-selects if exactly 1 ISO in script folder or Downloads)
-  Write-Step 2 $totalSteps 'Detecting Linux ISO'
-  $downloads = Join-Path $env:USERPROFILE 'Downloads'
-  $localIsos = @(Get-ChildItem -Path $ScriptDir -Filter '*.iso' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'portfix.iso' })
-  $dlIsos    = if (Test-Path $downloads) { @(Get-ChildItem -Path $downloads -Filter '*.iso' -File -ErrorAction SilentlyContinue) } else { @() }
-
-  if ($localIsos.Count -eq 1) {
-    $IsoPath = $localIsos[0].FullName
-    Write-Ok "Auto-selected ISO in builder folder: $($localIsos[0].Name)"
-  } elseif ($dlIsos.Count -eq 1) {
-    $IsoPath = $dlIsos[0].FullName
-    Write-Ok "Auto-selected ISO in Downloads: $($dlIsos[0].Name)"
-  } else {
-    Write-Info 'Opening file picker (multiple or no ISOs auto-detected)...'
-    $IsoPath = Select-IsoFile
-    if (-not $IsoPath) {
-      $manual = (Read-Host '  Paste full ISO path (or Enter to cancel)').Trim().Trim('"')
-      if (-not $manual -or -not (Test-Path $manual)) {
-        Write-Warn 'Cancelled - no ISO selected.'
-        exit 0
-      }
-      $IsoPath = $manual
+  # Step 2: ISO selection (always open the file picker for the user)
+  Write-Step 2 $totalSteps 'Select the Linux ISO file'
+  Write-Info 'Opening file picker (defaulting to Downloads)...'
+  $IsoPath = Select-IsoFile
+  if (-not $IsoPath) {
+    $manual = (Read-Host '  No file picked. Paste full ISO path (or press Enter to cancel)').Trim().Trim('"')
+    if (-not $manual -or -not (Test-Path $manual)) {
+      Write-Warn 'Cancelled - no ISO selected.'
+      exit 0
     }
-    Write-Ok "Selected ISO: $IsoPath"
+    $IsoPath = $manual
+  }
+  Write-Ok "Selected ISO: $IsoPath"
+  if (-not (Test-IsoChecksum $IsoPath)) {
+    Write-Warn 'Cancelled due to ISO checksum mismatch.'
+    try { Stop-Transcript | Out-Null } catch {}
+    exit 0
   }
 
-  # Single irreversible-action safety confirmation
+  # Single irreversible-action safety confirmation (skipped wipe warning in -TestMode)
   $TargetSizeGB = [math]::Round($TargetDisk.Size / 1GB, 1)
   $IsoSizeGB    = [math]::Round((Get-Item $IsoPath).Length / 1GB, 2)
-  Write-Host ''
-  Write-Host '  ===================== ONE-TIME CONFIRMATION ===================' -ForegroundColor Red
-  Write-Host "  ERASE DRIVE : Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName) ($TargetSizeGB GB, $($TargetDisk.BusType))" -ForegroundColor White
-  Write-Host "  INSTALL ISO : $(Split-Path -Leaf $IsoPath) ($IsoSizeGB GB)" -ForegroundColor White
-  Write-Host '  ALL DATA ON THE SELECTED DRIVE WILL BE PERMANENTLY DELETED!' -ForegroundColor Red
-  Write-Host '  After this, everything runs automatically until the VM opens.' -ForegroundColor Green
-  Write-Host '  ===============================================================' -ForegroundColor Red
-  $confirm = (Read-Host '  Type ERASE to start (anything else cancels)').Trim()
-  if ($confirm -cne 'ERASE') {
-    Write-Warn 'Cancelled by user. Nothing was changed.'
-    exit 0
+  if (-not $TestMode) {
+    $serial = if ($TargetDisk.SerialNumber) { $TargetDisk.SerialNumber.Trim() } else { 'N/A' }
+    Write-Host ''
+    Write-Host '  ===================== ONE-TIME CONFIRMATION ===================' -ForegroundColor Red
+    Write-Host "  ERASE DRIVE : Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName) ($TargetSizeGB GB, $($TargetDisk.BusType))" -ForegroundColor White
+    Write-Host "  SERIAL NO.  : $serial" -ForegroundColor Gray
+    Write-Host "  INSTALL ISO : $(Split-Path -Leaf $IsoPath) ($IsoSizeGB GB)" -ForegroundColor White
+    if ($TargetDisk.BusType -ne 'USB') {
+      Write-Host '  [WARNING]   : This drive is NOT connected over USB! Double-check it!' -ForegroundColor Yellow
+    }
+    if (Test-DiskHasWindows $TargetDisk.Number) {
+      Write-Host '  [DANGER]    : This drive appears to contain a Windows installation!' -ForegroundColor Red
+    }
+    Write-Host '  ALL DATA ON THE SELECTED DRIVE WILL BE PERMANENTLY DELETED!' -ForegroundColor Red
+    Write-Host '  After this, everything runs automatically until the VM opens.' -ForegroundColor Green
+    Write-Host '  ===============================================================' -ForegroundColor Red
+    $confirm = (Read-Host '  Type ERASE to start (anything else cancels)').Trim()
+    if ($confirm -cne 'ERASE') {
+      Write-Warn 'Cancelled by user. Nothing was changed.'
+      try { Stop-Transcript | Out-Null } catch {}
+      exit 0
+    }
+  } else {
+    Write-Ok "TEST MODE: Skipping ERASE prompt (using virtual $TestDiskSizeGB GB .vdi)."
   }
 }
 
@@ -265,10 +607,14 @@ if ($cs.HypervisorPresent) {
   if ($whp -ne 'Enabled') {
     Write-Info 'Enabling Windows Hypervisor Platform automatically...'
     Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart | Out-Null
-    Save-ResumeState -disk $TargetDisk -isoPath $IsoPath
-    Write-Ok 'Windows Hypervisor Platform enabled. Auto-resume scheduled for next login.'
-    Write-Host ''
-    Write-Host '  A one-time restart is required. This script will AUTO-START after login!' -ForegroundColor Cyan
+    if (-not $TestMode) {
+      Save-ResumeState -disk $TargetDisk -isoPath $IsoPath
+      Write-Ok 'Windows Hypervisor Platform enabled. Auto-resume scheduled for next login.'
+      Write-Host ''
+      Write-Host '  A one-time restart is required. This script will AUTO-START after login!' -ForegroundColor Cyan
+    } else {
+      Write-Ok 'Windows Hypervisor Platform enabled. Restart, then re-run with -TestMode.'
+    }
     $rb = (Read-Host '  Restart now? [Y/n]').Trim()
     if ($rb -eq '' -or $rb -match '^(y|yes)$') {
       Restart-Computer -Force
@@ -298,24 +644,52 @@ if (-not (Test-Path $VbmPath)) {
   Write-Ok 'VirtualBox is already installed.'
 }
 
-# Step 5: Build helper ISO & prepare target disk
-Write-Step 5 $totalSteps 'Building helper disc and preparing target SSD'
+# Step 5: Build helper ISO, fetch Alpine rescue ISO & prepare target disk
+Write-Step 5 $totalSteps 'Preparing helper disc, Alpine rescue ISO, and target disk'
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+# Clean up any leftover temp VMs/DVD locks from a previous interrupted run
+$ErrorActionPreference = 'Continue'
+foreach ($oldVm in @(@{n=$VmName; d=$VmDir}, @{n=$FixVmName; d=$FixVmDir}, @{n=$VerifyName; d=$VerifyDir})) {
+  if ((& $VbmPath list runningvms) -match "`"$($oldVm.n)`"") {
+    Write-Info "Stopping leftover VM '$($oldVm.n)' from a previous run..."
+    & $VbmPath controlvm $oldVm.n poweroff 2>$null | Out-Null
+    Start-Sleep -Seconds 2
+  }
+  if ((& $VbmPath list vms) -match "`"$($oldVm.n)`"") {
+    [void](Remove-VmSafely -name $oldVm.n -dir $oldVm.d -DetachPort0)
+  }
+}
+& $VbmPath closemedium dvd $FixIso 2>$null | Out-Null
+$ErrorActionPreference = 'Stop'
 Build-PortfixIso -sourceScript $FixScript -outIso $FixIso
-Write-Ok 'Helper ISO (portfix.iso) created.'
+Write-Ok 'Helper ISO (portfix.iso + localhost.apkovl.tar.gz) created.'
+$hasAlpine = Get-AlpineVirtIso -destPath $AlpineIso
 
-$verifyDisk = Get-Disk -Number $TargetDisk.Number -ErrorAction Stop
-if ($verifyDisk.IsBoot -or $verifyDisk.IsSystem -or $verifyDisk.FriendlyName -ne $TargetDisk.FriendlyName -or [int64]$verifyDisk.Size -ne [int64]$TargetDisk.Size) {
-  throw 'Target disk identity changed unexpectedly! Aborting for safety.'
-}
+if ($TestMode) {
+  $ErrorActionPreference = 'Continue'
+  & $VbmPath closemedium disk $TestVdi --delete 2>$null | Out-Null
+  $ErrorActionPreference = 'Stop'
+  if (Test-Path $TestVdi) { Remove-Item $TestVdi -Force }
+  $sizeMB = $TestDiskSizeGB * 1024
+  Write-Info "TEST MODE: Creating dynamic ${TestDiskSizeGB} GB virtual disk ($TestVdi)..."
+  & $VbmPath createmedium disk --filename $TestVdi --size $sizeMB --format VDI --variant Standard | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Failed to create test VDI disk.' }
+  Write-Ok "Test VDI created ($TestVdi)."
+  $verifyDisk = $null
+} else {
+  $verifyDisk = Get-Disk -Number $TargetDisk.Number -ErrorAction Stop
+  if ($verifyDisk.IsBoot -or $verifyDisk.IsSystem -or $verifyDisk.FriendlyName -ne $TargetDisk.FriendlyName -or [int64]$verifyDisk.Size -ne [int64]$TargetDisk.Size) {
+    throw 'Target disk identity changed unexpectedly! Aborting for safety.'
+  }
 
-Write-Info "Wiping Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName))..."
-if ($verifyDisk.IsOffline) { Set-Disk -Number $verifyDisk.Number -IsOffline $false }
-if ($verifyDisk.PartitionStyle -ne 'RAW') {
-  Clear-Disk -Number $verifyDisk.Number -RemoveData -RemoveOEM -Confirm:$false
+  Write-Info "Wiping Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName))..."
+  if ($verifyDisk.IsOffline) { Set-Disk -Number $verifyDisk.Number -IsOffline $false }
+  if ($verifyDisk.PartitionStyle -ne 'RAW') {
+    Clear-Disk -Number $verifyDisk.Number -RemoveData -RemoveOEM -Confirm:$false
+  }
+  Set-Disk -Number $verifyDisk.Number -IsOffline $true
+  Write-Ok "Disk $($verifyDisk.Number) wiped and set offline for exclusive VM access."
 }
-Set-Disk -Number $verifyDisk.Number -IsOffline $true
-Write-Ok "Disk $($verifyDisk.Number) wiped and set offline for exclusive VM access."
 
 # Step 6: Create & launch UEFI VirtualBox VM + auto-watch for shutdown
 Write-Step 6 $totalSteps 'Launching UEFI VirtualBox VM'
@@ -333,12 +707,21 @@ $cpus  = [math]::Min(6, [math]::Max(2, [int]$env:NUMBER_OF_PROCESSORS - 2))
 & $VbmPath modifyvm $VmName --firmware efi --memory $ramMB --cpus $cpus --ioapic on `
   --graphicscontroller vmsvga --vram 128 --nic1 nat --audio-enabled off `
   --usb-xhci on --mouse usbtablet --boot1 dvd --boot2 disk --boot3 none --boot4 none | Out-Null
-& $VbmPath createmedium disk --filename "$VmDir\ssd-raw.vmdk" --format VMDK --variant RawDisk `
-  --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Failed to create raw disk pointer for VirtualBox.' }
+if ($TestMode) {
+  $diskMedium = $TestVdi
+} else {
+  $diskMedium = "$VmDir\ssd-raw.vmdk"
+  $ErrorActionPreference = 'Continue'
+  & $VbmPath closemedium disk $diskMedium --delete 2>$null | Out-Null
+  $ErrorActionPreference = 'Stop'
+  if (Test-Path $diskMedium) { Remove-Item $diskMedium -Force }
+  & $VbmPath createmedium disk --filename $diskMedium --format VMDK --variant RawDisk `
+    --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Failed to create raw disk pointer for VirtualBox.' }
+}
 
 & $VbmPath storagectl $VmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache on | Out-Null
-& $VbmPath storageattach $VmName --storagectl SATA --port 0 --device 0 --type hdd --medium "$VmDir\ssd-raw.vmdk" | Out-Null
+& $VbmPath storageattach $VmName --storagectl SATA --port 0 --device 0 --type hdd --medium $diskMedium | Out-Null
 & $VbmPath storageattach $VmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $IsoPath | Out-Null
 & $VbmPath storageattach $VmName --storagectl SATA --port 2 --device 0 --type dvddrive --medium $FixIso | Out-Null
 
@@ -346,56 +729,195 @@ if ($LASTEXITCODE -ne 0) { throw 'Failed to create raw disk pointer for VirtualB
 if ($LASTEXITCODE -ne 0) { throw 'Failed to start VirtualBox VM.' }
 Write-Ok "VM running ($ramMB MB RAM, $cpus CPUs, UEFI mode)."
 
-# Copy the one-liner to Windows clipboard for convenience
-try { Set-Clipboard -Value $FixCmd } catch {}
-
 Write-Host ''
-Write-Host '================ IN THE VM WINDOW (ONLY MANUAL PART) ================' -ForegroundColor Cyan
+Write-Host '================ PHASE 1: INSTALL LINUX IN THE VM ================' -ForegroundColor Cyan
 Write-Host "  1. Run the Linux installer on the ONLY disk (VBOX HARDDISK, $TargetSizeGB GB)." -ForegroundColor White
-Write-Host '     When done: UNCHECK "Restart now" and close the installer.' -ForegroundColor Gray
-Write-Host '  2. Open a Terminal in the live desktop and run (also copied to clipboard):' -ForegroundColor White
-Write-Host "     $FixCmd" -ForegroundColor Yellow
-Write-Host '     It runs automatically with NO prompts and powers off the VM when done.' -ForegroundColor Gray
-Write-Host '=====================================================================' -ForegroundColor Cyan
+Write-Host '  2. When the installer finishes, simply SHUT DOWN the VM' -ForegroundColor White
+Write-Host '     (uncheck "Restart now" and shut down, OR close the VM window).' -ForegroundColor Gray
+if ($hasAlpine) {
+  Write-Host '  3. No terminal or commands needed! As soon as the VM shuts down,' -ForegroundColor Green
+  Write-Host '     Phase 2 runs the portability fix automatically in the background.' -ForegroundColor Green
+} else {
+  Write-Host '  3. (Alpine rescue ISO unavailable) Before shutting down, run:' -ForegroundColor Yellow
+  Write-Host '     sudo mkdir -p /tmp/pf && sudo mount -L PORTFIX /tmp/pf && sudo bash /tmp/pf/portable-fix.sh -y' -ForegroundColor Yellow
+}
+Write-Host '==================================================================' -ForegroundColor Cyan
 Write-Host ''
-Write-Info 'Watching VM automatically... cleanup will start the moment it powers off.'
+Write-Info 'Watching installer VM... Phase 2 starts automatically when it shuts down.'
 
-# Auto-detect VM shutdown (no Enter press needed!)
+# Auto-detect VM shutdown via VMState
 $ErrorActionPreference = 'Continue'
 Start-Sleep -Seconds 5
-while ((& $VbmPath list runningvms) -match "`"$VmName`"") {
-  Start-Sleep -Seconds 3
+function Get-VmState([string]$name) {
+  $info = & $VbmPath showvminfo $name --machinereadable 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $info) { return 'unknown' }
+  $line = $info | Where-Object { $_ -match '^VMState=' } | Select-Object -First 1
+  if ($line -match '^VMState="([^"]+)"') { return $Matches[1] }
+  return 'unknown'
 }
-Write-Ok 'VM shutdown detected! Running automatic cleanup...'
 
-# Step 7: Fully automatic cleanup & SSD restore
-Write-Step 7 $totalSteps 'Cleaning up VM and bringing SSD back online'
-if ((& $VbmPath list vms) -match "`"$VmName`"") {
-  & $VbmPath unregistervm $VmName --delete | Out-Null
-  Write-Ok "Removed temporary VM '$VmName'."
+while ($true) {
+  $state = Get-VmState $VmName
+  if ($state -in @('poweroff', 'aborted', 'saved', 'unknown')) { break }
+  Start-Sleep -Milliseconds 500
 }
-if (Test-Path $VmDir) { Remove-Item $VmDir -Recurse -Force }
+Write-Ok "Installer VM closed (state: $state)! Waiting for VirtualBox to release locks..."
+Start-Sleep -Seconds 2
+[void](Remove-VmSafely -name $VmName -dir $VmDir -DetachPort0)
+
+# Step 7: Phase 2 - 100% automatic headless portability fix via Alpine rescue VM
+Write-Step 7 $totalSteps 'Applying portability fix automatically (headless)'
+$portfixOk = $false
+if ($hasAlpine) {
+  if (Test-Path $SerialLog) { Remove-Item $SerialLog -Force -ErrorAction SilentlyContinue }
+  [void](Remove-VmSafely -name $FixVmName -dir $FixVmDir -DetachPort0)
+
+  $fixDisk = if ($TestMode) { $TestVdi } else { "$FixVmDir\ssd-raw.vmdk" }
+  & $VbmPath createvm --name $FixVmName --ostype Linux_64 --register | Out-Null
+  & $VbmPath modifyvm $FixVmName --firmware efi --memory 2048 --cpus 2 --ioapic on `
+    --graphicscontroller vmsvga --vram 16 --nic1 nat --nictype1 virtio --audio-enabled off `
+    --boot1 dvd --boot2 none --boot3 none --boot4 none `
+    --uart1 0x3F8 4 --uartmode1 file $SerialLog | Out-Null
+
+  if (-not $TestMode) {
+    $ErrorActionPreference = 'Continue'
+    & $VbmPath closemedium disk $fixDisk --delete 2>$null | Out-Null
+    if (Test-Path $fixDisk) { Remove-Item $fixDisk -Force }
+    & $VbmPath createmedium disk --filename $fixDisk --format VMDK --variant RawDisk `
+      --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Warn 'Could not attach raw disk to headless fix VM.'
+    }
+  }
+
+  & $VbmPath storagectl $FixVmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache on | Out-Null
+  & $VbmPath storageattach $FixVmName --storagectl SATA --port 0 --device 0 --type hdd --medium $fixDisk | Out-Null
+  & $VbmPath storageattach $FixVmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $AlpineIso | Out-Null
+  & $VbmPath storageattach $FixVmName --storagectl SATA --port 2 --device 0 --type dvddrive --medium $FixIso | Out-Null
+
+  Write-Info 'Starting headless Alpine rescue VM (streaming live log below)...'
+  & $VbmPath startvm $FixVmName --type headless | Out-Null
+  if ($LASTEXITCODE -eq 0) {
+    $seenLen = 0
+    $deadline = (Get-Date).AddMinutes(10)
+    Start-Sleep -Seconds 3
+    while ((Get-Date) -lt $deadline) {
+      if (Test-Path $SerialLog) {
+        try {
+          $fs = [IO.File]::Open($SerialLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+          if ($fs.Length -gt $seenLen) {
+            $fs.Seek($seenLen, [IO.SeekOrigin]::Begin) | Out-Null
+            $buf = New-Object byte[] ($fs.Length - $seenLen)
+            $read = $fs.Read($buf, 0, $buf.Length)
+            $seenLen += $read
+            $chunk = [Text.Encoding]::UTF8.GetString($buf, 0, $read)
+            Write-Host $chunk -NoNewline -ForegroundColor DarkGray
+          }
+          $fs.Close()
+        } catch {}
+      }
+      $fsState = Get-VmState $FixVmName
+      if ($fsState -in @('poweroff', 'aborted', 'saved', 'unknown')) { break }
+      Start-Sleep -Milliseconds 750
+    }
+    if ((Get-VmState $FixVmName) -eq 'running') {
+      Write-Warn 'Headless fix timed out after 10 minutes; powering off VM.'
+      & $VbmPath controlvm $FixVmName poweroff 2>$null | Out-Null
+    }
+    Start-Sleep -Seconds 2
+    if (Test-Path $SerialLog) {
+      $fullSerial = Get-Content $SerialLog -Raw -ErrorAction SilentlyContinue
+      if ($fullSerial -match 'PORTFIX_DONE') {
+        $portfixOk = $true
+        Write-Host ''
+        Write-Ok 'Portability fix completed automatically!'
+      } else {
+        Write-Host ''
+        Write-Warn "Portability fix did not report PORTFIX_DONE. Inspect log: $SerialLog"
+      }
+    }
+  } else {
+    Write-Warn 'Failed to start headless Alpine rescue VM.'
+  }
+  [void](Remove-VmSafely -name $FixVmName -dir $FixVmDir -DetachPort0)
+} else {
+  Write-Info 'Skipped automatic Phase 2 because Alpine rescue ISO could not be downloaded.'
+}
 $ErrorActionPreference = 'Stop'
 
-$finalDisk = Get-Disk -Number $verifyDisk.Number -ErrorAction SilentlyContinue
-if ($finalDisk -and $finalDisk.IsOffline) {
-  Set-Disk -Number $finalDisk.Number -IsOffline $false
-  Write-Ok "Disk $($finalDisk.Number) is back online in Windows."
-}
+# Step 8: Fully automatic cleanup & SSD restore
+Write-Step 8 $totalSteps 'Cleaning up temporary files and finishing'
 
 Clear-ResumeState
-Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
-Write-Ok 'Temporary helper files cleaned up.'
+Remove-Item $FixSrcDir -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item $FixIso -Force -ErrorAction SilentlyContinue
 
-Write-Host ''
-Write-Host '  Final disk layout:' -ForegroundColor Cyan
-Get-Disk | Format-Table Number,FriendlyName,BusType,PartitionStyle,IsOffline,IsBoot,IsSystem,@{n='SizeGB';e={[math]::Round($_.Size/1GB,1)}} -AutoSize | Out-Host
-Get-Partition -DiskNumber $verifyDisk.Number -ErrorAction SilentlyContinue | Format-Table DiskNumber,PartitionNumber,Type,@{n='SizeGB';e={[math]::Round($_.Size/1GB,1)}} -AutoSize | Out-Host
+if ($TestMode) {
+  Write-Host ''
+  Write-Host '================================================================' -ForegroundColor Green
+  Write-Host '  TEST MODE COMPLETE! No physical drives were touched.          ' -ForegroundColor Green
+  Write-Host '================================================================' -ForegroundColor Green
+  Write-Host "  Test disk: $TestVdi" -ForegroundColor White
+  Write-Host "  Log file : $LogFile" -ForegroundColor Gray
 
-Write-Host '================================================================' -ForegroundColor Green
-Write-Host '  ALL DONE! Your portable UEFI Linux SSD is ready to boot.      ' -ForegroundColor Green
-Write-Host '================================================================' -ForegroundColor Green
-Write-Host '  Boot menu keys: F11 (MSI/ASRock) | F12 (Dell/Lenovo/Gigabyte) | F9 (HP) | F8 (ASUS)' -ForegroundColor White
-Write-Host '  If Windows asks to "format the disk", always click Cancel.' -ForegroundColor Gray
+  $bootVerify = (Read-Host '  Test-boot the installed .vdi in a fresh UEFI VM (no ISO)? [Y/n]').Trim()
+  if (($bootVerify -eq '' -or $bootVerify -match '^(y|yes)$') -and (Test-Path $TestVdi)) {
+    $ErrorActionPreference = 'Continue'
+    [void](Remove-VmSafely -name $VerifyName -dir $VerifyDir -DetachPort0)
+    $ramMB = [math]::Min(8192, [math]::Max(4096, [math]::Floor(($cs.TotalPhysicalMemory / 1MB) / 4)))
+    $cpus  = [math]::Min(6, [math]::Max(2, [int]$env:NUMBER_OF_PROCESSORS - 2))
+    & $VbmPath createvm --name $VerifyName --ostype Linux_64 --register | Out-Null
+    & $VbmPath modifyvm $VerifyName --firmware efi --memory $ramMB --cpus $cpus --ioapic on `
+      --graphicscontroller vmsvga --vram 128 --nic1 nat --audio-enabled off `
+      --usb-xhci on --mouse usbtablet --boot1 disk --boot2 none --boot3 none --boot4 none | Out-Null
+    & $VbmPath storagectl $VerifyName --name SATA --add sata --controller IntelAhci --portcount 1 --hostiocache on | Out-Null
+    & $VbmPath storageattach $VerifyName --storagectl SATA --port 0 --device 0 --type hdd --medium $TestVdi | Out-Null
+    & $VbmPath startvm $VerifyName --type gui | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+      Write-Ok 'Boot-verification VM started with NO ISO attached!'
+      Write-Info 'If Linux boots cleanly, your portable SSD build works. Close/power off that VM when done.'
+      Start-Sleep -Seconds 5
+      while ((Get-VmState $VerifyName) -notin @('poweroff', 'aborted', 'saved', 'unknown')) {
+        Start-Sleep -Milliseconds 500
+      }
+      Start-Sleep -Seconds 2
+    } else {
+      Write-Warn 'Could not start boot-verification VM.'
+    }
+    [void](Remove-VmSafely -name $VerifyName -dir $VerifyDir -DetachPort0)
+    $ErrorActionPreference = 'Stop'
+  }
+
+  $del = (Read-Host '  Delete the test VDI file now? [y/N]').Trim()
+  if ($del -match '^(y|yes)$') {
+    $ErrorActionPreference = 'Continue'
+    & $VbmPath closemedium disk $TestVdi --delete 2>$null | Out-Null
+    $ErrorActionPreference = 'Stop'
+    Remove-Item $TestVdi -Force -ErrorAction SilentlyContinue
+    Write-Ok 'Test VDI deleted.'
+  } else {
+    Write-Ok "Kept $TestVdi for future boot checks."
+  }
+} else {
+  $finalDisk = Get-Disk -Number $verifyDisk.Number -ErrorAction SilentlyContinue
+  if ($finalDisk -and $finalDisk.IsOffline) {
+    Set-Disk -Number $finalDisk.Number -IsOffline $false
+    Write-Ok "Disk $($finalDisk.Number) is back online in Windows."
+  }
+
+  Write-Ok "Temporary helper files cleaned up. Log saved to: $LogFile"
+
+  Write-Host ''
+  Write-Host '  Final disk layout:' -ForegroundColor Cyan
+  Get-Disk | Format-Table Number,FriendlyName,BusType,PartitionStyle,IsOffline,IsBoot,IsSystem,@{n='SizeGB';e={[math]::Round($_.Size/1GB,1)}} -AutoSize | Out-Host
+  Get-Partition -DiskNumber $verifyDisk.Number -ErrorAction SilentlyContinue | Format-Table DiskNumber,PartitionNumber,Type,@{n='SizeGB';e={[math]::Round($_.Size/1GB,1)}} -AutoSize | Out-Host
+
+  Write-Host '================================================================' -ForegroundColor Green
+  Write-Host '  ALL DONE! Your portable UEFI Linux SSD is ready to boot.      ' -ForegroundColor Green
+  Write-Host '================================================================' -ForegroundColor Green
+  Write-Host '  Boot menu keys: F11 (MSI/ASRock) | F12 (Dell/Lenovo/Gigabyte) | F9 (HP) | F8 (ASUS)' -ForegroundColor White
+  Write-Host '  If Windows asks to "format the disk", always click Cancel.' -ForegroundColor Gray
+}
+try { Stop-Transcript | Out-Null } catch {}
 Write-Host ''
 Read-Host 'Press Enter to close'
