@@ -21,31 +21,47 @@ A distributable Windows tool that turns an external SSD or USB drive into a **pl
 - **Zero-prompt fix + auto-shutdown**: `portable-fix.sh -y` applies all portability fixes with no prompts and powers off the VM automatically.
 - **Auto-detects VM shutdown**, removes the temporary VM, deletes temp files, brings your SSD back online in Windows, and prints the final layout.
 
-## How to Use
-1. Plug in your external SSD/USB drive (20 GB+ recommended; **everything on it will be erased**).
-2. Double-click **`Make-Portable-Linux.bat`** and approve the Administrator prompt.
-3. Select your removable drive and `.iso` file, then confirm by typing **`ERASE`**.
-4. *(If prompted for a one-time reboot, approve it — the tool automatically resumes after login.)*
-5. When the VirtualBox window opens:
-   - Run the normal Linux installer on `VBOX HARDDISK`, then **shut down the VM** when finished.
-   - No terminal, no commands, no pasting — **Phase 2 runs automatically** in a headless Alpine rescue VM and streams progress right into PowerShell.
-6. Once cleanup finishes, your portable SSD is brought back online in Windows and ready to boot! *(Note: if you encrypt your Linux root partition with LUKS, run `portable-fix.sh` interactively because headless mode cannot enter your passphrase.)*
+Step-by-Step Guide
+Download this folder (click Code → Download ZIP, then right-click the ZIP → Extract All).
+Plug in your USB drive.
+Start the tool: Double-click Make-Portable-Linux.bat and click Yes when Windows asks for Administrator permission.
+Pick your USB drive: Type the number next to your USB drive and press Enter.
+Pick your Linux file: Select the .iso file you downloaded in the file window and click Open.
+Confirm: Double-check that the right USB drive is shown, type ERASE (all caps), and press Enter.
+If your PC needs a built-in Windows feature enabled, the tool will ask to restart once. Approve it — it automatically reopens and continues after you log back in.
+Wait for setup: The tool automatically installs VirtualBox (if you don't already have it) and opens a new window running Linux.
+Install Linux in the new window:
+Click the Install button on the Linux screen.
+Follow the normal prompts (language, timezone, your name, and password).
+When asked where to install, choose Erase disk. Only one disk is shown (VBOX HARDDISK) — that's your USB drive.
+Tip: Keep the default filesystem (btrfs or ext4) and leave LVM and Encryption off so the automatic finish works smoothly.
+When installation finishes, uncheck "Restart now" and shut down that Linux window (Power menu → Shut Down).
+Wait 1–2 minutes: Leave the PowerShell window open! Once the Linux window closes, the tool automatically makes the drive bootable on any PC, cleans everything up, and prints ALL DONE!.
 
-## Booting Your Portable SSD
-- Power on and tap your PC's boot menu key:
-  - **F11**: MSI, ASRock
-  - **F12**: Dell, Lenovo, Gigabyte
-  - **F9**: HP
-  - **F8**: ASUS
-- Select your USB SSD.
+IMPORTANT
+
+If Windows ever pops up a message saying "You need to format the disk before you can use it", always click Cancel. Windows simply can't read Linux files—your drive is fine.
+
+How to Boot Into Your Portable Linux Drive
+Plug the USB drive into any computer (use a fast USB 3 port — usually blue, red, or USB-C).
+Turn on or restart the computer, and repeatedly tap the Boot Menu key right as the screen turns on:
+PC / Motherboard Brand	Boot Menu Key
+Dell, Lenovo, Gigabyte	F12
+MSI, ASRock	F11
+HP	F9
+ASUS	F8
+Pick your USB drive from the list and press Enter — Linux starts right up!
+Want Windows back? Just restart normally without tapping the boot key (or unplug the USB drive).
+
+TIP
+
+Always Shut Down Linux properly before unplugging the USB drive.
+If a computer refuses to boot from the USB drive, open that PC's BIOS settings and disable Secure Boot.
+
+## Additional Information
 - On some PCs you may need to disable **Secure Boot** in BIOS (or enroll keys with `sbctl`).
 - On an **NVIDIA** PC using CachyOS, run `sudo chwd -a` once after first boot.
 - Always click **Cancel** if Windows prompts to format the Linux partition.
-
-## Testing Without a Real Drive
-Double-click **`Test-Portable-Linux.bat`** (or run `.\Make-Portable-Linux.ps1 -TestMode` in PowerShell — it requests Administrator privileges automatically).
-
-This creates a temporary dynamic 32 GB virtual disk (`%TEMP%\PortableLinuxBuilder\test-ssd.vdi`, expandable) instead of touching any physical drive. You can pass `-TestDiskSizeGB 40` to change its size. At the end, it offers to **test-boot the `.vdi` in a fresh UEFI VM with no ISO attached** to confirm the build actually boots, then lets you keep or delete the `.vdi`.
 
 ## Files in This Folder
 - `Make-Portable-Linux.bat` — One-click elevated launcher
