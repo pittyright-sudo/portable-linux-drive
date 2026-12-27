@@ -20,19 +20,69 @@ A distributable Windows tool that turns an external SSD or USB drive into a **pl
 - **Zero-prompt fix + auto-shutdown**: `portable-fix.sh -y` applies all portability fixes with no prompts and powers off the VM automatically.
 - **Auto-detects VM shutdown**, removes the temporary VM, deletes temp files, brings your SSD back online in Windows, and prints the final layout.
 
-## How to Use
-1. Plug in your external SSD/USB drive (20 GB+ recommended; **everything on it will be erased**).
-2. Double-click **`Make-Portable-Linux.bat`** and approve the Administrator prompt.
-3. Confirm the detected drive & ISO by typing **`ERASE`**.
-4. *(If prompted for a one-time reboot, approve it — the tool automatically resumes after login.)*
-5. When the VirtualBox window opens:
-   - Run the normal Linux installer on `VBOX HARDDISK` and **uncheck "Restart now"** when done.
-   - Open a Terminal in the live desktop and run:
-     ```bash
-     sudo mkdir -p /tmp/pf && sudo mount -L PORTFIX /tmp/pf && sudo bash /tmp/pf/portable-fix.sh -y
-     ```
-   - The script runs automatically and **powers off the VM**.
-6. Wait a few seconds — the PowerShell window detects shutdown automatically and finishes everything.
+# Portable Linux SSD Builder
+
+Turn an external USB SSD or fast USB drive into a **plug-and-play portable Linux drive** right from Windows — **without touching or risking your Windows computer.**
+
+> [!NOTE]
+> Your main Windows drive is hidden from the tool and never attached to the installer, so you cannot accidentally erase Windows.
+
+## What You Need
+- A **Windows 10 or 11** PC with an internet connection
+- An **external USB SSD** or fast USB drive (**32 GB or larger**)
+  > [!CAUTION]
+  > **Everything currently on the USB drive you pick will be permanently erased.** Back up anything important first.
+- A Linux installer file ending in **`.iso`** (for example: [Ubuntu](https://ubuntu.com/download/desktop), [Linux Mint](https://linuxmint.com/download.php), [CachyOS](https://cachyos.org/download/), or [Nobara](https://nobaraproject.org/download-nobara/))
+
+---
+
+## Step-by-Step Guide
+
+1. **Download this folder** (click **Code → Download ZIP**, then right-click the ZIP → **Extract All**).
+2. **Plug in your USB drive.**
+3. **Start the tool:** Double-click **`Make-Portable-Linux.bat`** and click **Yes** when Windows asks for Administrator permission.
+4. **Pick your USB drive:** Type the number next to your USB drive and press **Enter**.
+5. **Pick your Linux file:** Select the `.iso` file you downloaded in the file window and click **Open**.
+6. **Confirm:** Double-check that the right USB drive is shown, type **`ERASE`** (all caps), and press **Enter**.
+   - *If your PC needs a built-in Windows feature enabled, the tool will ask to restart once. Approve it — it automatically reopens and continues after you log back in.*
+7. **Wait for setup:** The tool automatically installs VirtualBox (if you don't already have it) and opens a new window running Linux.
+8. **Install Linux in the new window:**
+   - Click the **Install** button on the Linux screen.
+   - Follow the normal prompts (language, timezone, your name, and password).
+   - When asked where to install, choose **Erase disk**. Only one disk is shown (`VBOX HARDDISK`) — that's your USB drive.
+   - *Tip: Keep the default filesystem (`btrfs` or `ext4`) and leave **LVM** and **Encryption** off so the automatic finish works smoothly.*
+   - When installation finishes, **uncheck "Restart now"** and **shut down** that Linux window (Power menu → **Shut Down**).
+9. **Wait 1–2 minutes:** Leave the PowerShell window open! Once the Linux window closes, the tool automatically makes the drive bootable on any PC, cleans everything up, and prints **`ALL DONE!`**.
+
+> [!IMPORTANT]
+> If Windows ever pops up a message saying *"You need to format the disk before you can use it"*, **always click Cancel.** Windows simply can't read Linux files—your drive is fine.
+
+---
+
+## How to Boot Into Your Portable Linux Drive
+
+1. Plug the USB drive into any computer (use a fast **USB 3** port — usually blue, red, or USB-C).
+2. Turn on or restart the computer, and **repeatedly tap the Boot Menu key** right as the screen turns on:
+
+| PC / Motherboard Brand | Boot Menu Key |
+| :--- | :---: |
+| Dell, Lenovo, Gigabyte | **F12** |
+| MSI, ASRock | **F11** |
+| HP | **F9** |
+| ASUS | **F8** |
+
+3. Pick your USB drive from the list and press **Enter** — Linux starts right up!
+4. **Want Windows back?** Just restart normally without tapping the boot key (or unplug the USB drive).
+
+> [!TIP]
+> - Always **Shut Down** Linux properly before unplugging the USB drive.
+> - If a computer refuses to boot from the USB drive, open that PC's BIOS settings and disable **Secure Boot**.
+
+---
+
+## Testing Without a Real Drive
+
+Want to try the tool safely before erasing a real drive? Double-click **`Test-Portable-Linux.bat`**. It uses a temporary virtual disk file instead of a real USB drive and lets you test-boot the finished result inside a fresh virtual machine.
 
 ## Booting Your Portable SSD
 - Power on and tap your PC's boot menu key:
