@@ -20,13 +20,6 @@ A distributable Windows tool that turns an external SSD or USB drive into a **pl
 - **Zero-prompt fix + auto-shutdown**: `portable-fix.sh -y` applies all portability fixes with no prompts and powers off the VM automatically.
 - **Auto-detects VM shutdown**, removes the temporary VM, deletes temp files, brings your SSD back online in Windows, and prints the final layout.
 
-# Portable Linux SSD Builder
-
-Turn an external USB SSD or fast USB drive into a **plug-and-play portable Linux drive** right from Windows — **without touching or risking your Windows computer.**
-
-> [!NOTE]
-> Your main Windows drive is hidden from the tool and never attached to the installer, so you cannot accidentally erase Windows.
-
 ## What You Need
 - A **Windows 10 or 11** PC with an internet connection
 - An **external USB SSD** or fast USB drive (**32 GB or larger**)
