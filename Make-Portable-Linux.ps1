@@ -24,7 +24,7 @@ param(
   [switch]$NoPause
 )
 
-$AppVersion = '2.0.0'
+$AppVersion = '2.0.1'
 $ErrorActionPreference = 'Stop'
 $ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Launcher   = Join-Path $ScriptDir 'Make-Portable-Linux.bat'
@@ -673,15 +673,18 @@ if (-not $resuming) {
 $TargetSizeGB = [math]::Round($TargetDisk.Size / 1GB, 1)
 
 # Detect removable USB flash media (runs on both fresh and reboot-resumed runs)
+$isRemovableFlash = $false
 if (-not $TestMode -and $TargetDisk.Number -ge 0) {
   try {
     $dd = Get-CimInstance Win32_DiskDrive -Filter "Index=$($TargetDisk.Number)" -ErrorAction SilentlyContinue
     if ($dd -and $dd.MediaType -match 'Removable') {
+      $isRemovableFlash = $true
       Write-Warn 'Detected a removable USB flash drive (slower than a USB SSD).'
       if (-not $SkipDrivers) {
         $SkipDrivers = $true
         Write-Info 'Auto-enabling --skip-drivers to reduce writes and prevent flash-drive I/O errors.'
       }
+      Write-Info 'Using unbuffered VirtualBox SATA I/O (--hostiocache off) to prevent flash-drive write bursts.'
     }
   } catch {}
 }
@@ -802,6 +805,7 @@ if ($TestMode) {
     $diskSetOffline = $true
     Write-Ok "Disk $($verifyDisk.Number) set offline for exclusive VM access."
   } catch {
+    $isRemovableFlash = $true
     Write-Warn "Removable flash drive cannot be set offline in Windows ($($_.Exception.Message.Trim()))."
     Write-Info 'Temporarily disabling Windows automount (mountvol /N) — please do not plug/unplug other USB drives until Step 8 finishes.'
     & mountvol /N 2>$null | Out-Null
@@ -854,7 +858,8 @@ if ($TestMode) {
   if ($LASTEXITCODE -ne 0) { throw 'Failed to create raw disk pointer for VirtualBox.' }
 }
 
-& $VbmPath storagectl $VmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache on | Out-Null
+$hostIoCache = if ($isRemovableFlash) { 'off' } else { 'on' }
+& $VbmPath storagectl $VmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache $hostIoCache | Out-Null
 & $VbmPath storageattach $VmName --storagectl SATA --port 0 --device 0 --type hdd --medium $diskMedium | Out-Null
 & $VbmPath storageattach $VmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $IsoPath | Out-Null
 & $VbmPath storageattach $VmName --storagectl SATA --port 2 --device 0 --type dvddrive --medium $FixIso | Out-Null
@@ -921,7 +926,8 @@ if ($hasAlpine) {
     }
   }
 
-  & $VbmPath storagectl $FixVmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache on | Out-Null
+  $hostIoCache = if ($isRemovableFlash) { 'off' } else { 'on' }
+  & $VbmPath storagectl $FixVmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache $hostIoCache | Out-Null
   & $VbmPath storageattach $FixVmName --storagectl SATA --port 0 --device 0 --type hdd --medium $fixDisk | Out-Null
   & $VbmPath storageattach $FixVmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $AlpineIso | Out-Null
   & $VbmPath storageattach $FixVmName --storagectl SATA --port 2 --device 0 --type dvddrive --medium $FixIso | Out-Null
