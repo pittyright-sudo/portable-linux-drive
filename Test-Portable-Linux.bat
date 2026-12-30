@@ -1,5 +1,5 @@
 @echo off
-title Portable Linux SSD Builder (Test Mode)
+title Portable Linux Builder v2.0.3 (Test Mode)
 cd /d "%~dp0"
 
 :: Check for Administrator privileges and re-launch elevated if needed

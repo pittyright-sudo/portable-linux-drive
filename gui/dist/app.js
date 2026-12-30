@@ -216,6 +216,12 @@ function appendLog(line, level = "info") {
   el.scrollTop = el.scrollHeight;
 
   // Update per-task progress bar smoothly from live log milestones
+  const flashMatch = line.match(/Flashing USB:\s*(\d+)%/i);
+  if (flashMatch) {
+    const pct = Number(flashMatch[1]);
+    setTaskProgress(pct, line.replace(/^\s*\[\.\.\]\s*/, "").trim(), true);
+    return;
+  }
   const apkMatch = line.match(/\((\s*\d+)\/(\d+)\)\s+Installing/i);
   if (apkMatch) {
     const cur = Number(apkMatch[1].trim());

@@ -24,13 +24,14 @@ param(
   [switch]$NoPause
 )
 
-$AppVersion = '2.0.2'
+$AppVersion = '2.0.3'
 $ErrorActionPreference = 'Stop'
 $ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Launcher   = Join-Path $ScriptDir 'Make-Portable-Linux.bat'
 $WorkDir    = Join-Path $env:TEMP 'PortableLinuxBuilder'
 $LogFile    = Join-Path $WorkDir 'run.log'
 $TestVdi    = Join-Path $WorkDir 'test-ssd.vdi'
+$FlashVdi   = Join-Path $WorkDir 'flash-stage.vdi'
 $ResumeFile = Join-Path $WorkDir 'resume.json'
 $FixSrcDir   = Join-Path $WorkDir 'fixiso'
 $FixIso      = Join-Path $WorkDir 'portfix.iso'
@@ -254,7 +255,6 @@ function Build-PortfixIso([string]$sourceScript, [string]$outIso) {
 #!/bin/sh
 exec > /dev/ttyS0 2>&1
 echo "=== PORTFIX_START ==="
-echo "[..] Waiting for target disk..."
 if [ ! -d "/lib/modules/$(uname -r)/kernel/fs/btrfs" ]; then
   MODLOOP="$(find /media -maxdepth 3 -name 'modloop*' 2>/dev/null | head -n1)"
   if [ -n "$MODLOOP" ]; then
@@ -268,10 +268,6 @@ fi
 echo "[..] Loading storage, USB, filesystem, and network modules..."
 for m in xhci_hcd xhci_pci ehci_hcd ehci_pci ohci_hcd usb_storage uas sd_mod scsi_mod btrfs ext4 xfs f2fs vfat fat nls_cp437 nls_iso8859_1 dm_crypt af_packet e1000 e1000e virtio_net; do
   modprobe "$m" 2>/dev/null || true
-done
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  [ -b /dev/sda ] && break
-  sleep 1
 done
 echo "[..] Bringing up network..."
 NETIF=""
@@ -300,7 +296,7 @@ if ! grep -q 'dl-cdn.alpinelinux.org' /etc/apk/repositories 2>/dev/null; then
   echo "https://dl-cdn.alpinelinux.org/alpine/v${VER}/main" >> /etc/apk/repositories
   echo "https://dl-cdn.alpinelinux.org/alpine/v${VER}/community" >> /etc/apk/repositories
 fi
-echo "[..] Installing Alpine helper tools..."
+echo "[..] Installing Alpine helper tools (while USB drive finishes enumerating)..."
 APK_OK=0
 for try in 1 2 3; do
   if apk add --no-cache bash lsblk util-linux btrfs-progs e2fsprogs dosfstools xfsprogs 2>&1; then
@@ -309,6 +305,11 @@ for try in 1 2 3; do
   fi
   echo "[..] apk retry $try failed, waiting 3s..."
   sleep 3
+done
+echo "[..] Waiting for target disk (/dev/sda)..."
+for i in $(seq 1 20); do
+  [ -b /dev/sda ] && break
+  sleep 1
 done
 echo "[..] Running portable-fix.sh -y..."
 if [ "$APK_OK" = "1" ] && [ -x /bin/bash ] && PORTFIX_NO_POWEROFF=1 PORTFIX_SKIP_DRIVERS=$__SKIP_DRIVERS__ /bin/bash /root/portable-fix.sh -y; then
@@ -442,75 +443,185 @@ function Select-IsoFile {
   return $null
 }
 
-function Find-VBoxUsbDevice([int]$diskNumber) {
-  try {
-    $dd = Get-CimInstance Win32_DiskDrive -Filter "Index=$diskNumber" -ErrorAction SilentlyContinue
-    if (-not $dd -or -not $dd.PNPDeviceID) { return $null }
-    $parent = (Get-PnpDeviceProperty -InstanceId $dd.PNPDeviceID -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue).Data
-    if (-not $parent -or ($parent -notmatch 'VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})')) { return $null }
-    $vid = $Matches[1].ToLower()
-    $pidHex = $Matches[2].ToLower()
-    $pnpSerial = if ($parent -match '\\([^\\]+)$') { $Matches[1].Trim() } else { '' }
+function Write-VdiToPhysicalDisk([string]$vdiPath, [int]$diskNumber, [int64]$diskSizeBytes) {
+  if (-not ('VdiFlasher' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
-    $raw = (& $VbmPath list usbhost 2>$null) -join "`n"
-    $blocks = $raw -split "(?m)^UUID:\s+" | Select-Object -Skip 1
-    $matches = @()
-    foreach ($b in $blocks) {
-      $uuid = ($b -split "`r?`n")[0].Trim()
-      $bVid = if ($b -match 'VendorId:\s+0x([0-9a-fA-F]{4})') { $Matches[1].ToLower() } else { '' }
-      $bPid = if ($b -match 'ProductId:\s+0x([0-9a-fA-F]{4})') { $Matches[1].ToLower() } else { '' }
-      $bSer = if ($b -match 'SerialNumber:\s+(.+)') { $Matches[1].Trim() } else { '' }
-      $bProd = if ($b -match 'Product:\s+(.+)') { $Matches[1].Trim() } else { '' }
-      if ($bVid -eq $vid -and $bPid -eq $pidHex) {
-        $matches += [pscustomobject]@{
-          Uuid = $uuid; Vid = $vid; Pid = $pidHex; Serial = $bSer; Product = $bProd; ParentPnp = $parent
+public static class VdiFlasher {
+  const uint GENERIC_READ          = 0x80000000;
+  const uint GENERIC_WRITE         = 0x40000000;
+  const uint FILE_SHARE_READ       = 0x00000001;
+  const uint FILE_SHARE_WRITE      = 0x00000002;
+  const uint OPEN_EXISTING         = 3;
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern SafeFileHandle CreateFileW(
+    string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+    IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+    uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetFilePointerEx(
+    SafeFileHandle hFile, long liDistanceToMove, out long lpNewFilePointer, uint dwMoveMethod);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool WriteFile(
+    SafeFileHandle hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite,
+    out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool FlushFileBuffers(SafeFileHandle hFile);
+
+  static void WriteAt(SafeFileHandle h, long offset, byte[] buf, int count) {
+    long newPos;
+    if (!SetFilePointerEx(h, offset, out newPos, 0))
+      throw new IOException("SetFilePointerEx failed at offset " + offset + " (Win32 " + Marshal.GetLastWin32Error() + ")");
+    uint written;
+    if (!WriteFile(h, buf, (uint)count, out written, IntPtr.Zero) || written != (uint)count)
+      throw new IOException("WriteFile failed at offset " + offset + " (Win32 " + Marshal.GetLastWin32Error() + ", wrote " + written + "/" + count + ")");
+  }
+
+  public static long Flash(string vdiPath, int diskNumber, long diskSizeBytes, Action<int, long, long> onProgress) {
+    using (FileStream vdi = new FileStream(vdiPath, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+      byte[] hdr = new byte[512];
+      if (vdi.Read(hdr, 0, 512) != 512) throw new InvalidDataException("VDI header truncated.");
+      uint sig = BitConverter.ToUInt32(hdr, 0x40);
+      if (sig != 0xBEDA107F) throw new InvalidDataException("Invalid VDI signature: 0x" + sig.ToString("X8"));
+
+      uint offBlocks = BitConverter.ToUInt32(hdr, 0x154);
+      uint offData   = BitConverter.ToUInt32(hdr, 0x158);
+      long cbDisk    = BitConverter.ToInt64(hdr, 0x170);
+      uint cbBlock   = BitConverter.ToUInt32(hdr, 0x178);
+      uint cBlocks   = BitConverter.ToUInt32(hdr, 0x180);
+
+      if (cbBlock == 0 || cBlocks == 0) throw new InvalidDataException("Invalid VDI block geometry.");
+
+      vdi.Seek(offBlocks, SeekOrigin.Begin);
+      byte[] mapBytes = new byte[cBlocks * 4];
+      int mapRead = 0;
+      while (mapRead < mapBytes.Length) {
+        int r = vdi.Read(mapBytes, mapRead, mapBytes.Length - mapRead);
+        if (r <= 0) throw new InvalidDataException("VDI block map truncated.");
+        mapRead += r;
+      }
+
+      uint[] map = new uint[cBlocks];
+      long totalBlocks = 0;
+      for (uint i = 0; i < cBlocks; i++) {
+        uint entry = BitConverter.ToUInt32(mapBytes, (int)(i * 4));
+        map[i] = entry;
+        long physOff = (long)i * cbBlock;
+        if (entry < 0xFFFFFFFE && physOff + cbBlock <= diskSizeBytes) totalBlocks++;
+      }
+
+      string devPath = @"\\.\PhysicalDrive" + diskNumber;
+      using (SafeFileHandle hDisk = CreateFileW(devPath, GENERIC_READ | GENERIC_WRITE,
+               FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero)) {
+        if (hDisk.IsInvalid)
+          throw new IOException("CreateFileW failed on " + devPath + " (Win32 " + Marshal.GetLastWin32Error() + ")");
+
+        // Zero first 16 MiB and last 2 MiB (1 MiB aligned) to clear any stale GPT/MBR headers
+        byte[] zeroBuf = new byte[1024 * 1024];
+        long headCount = Math.Min(16L, diskSizeBytes / zeroBuf.Length);
+        for (long i = 0; i < headCount; i++) {
+          WriteAt(hDisk, i * zeroBuf.Length, zeroBuf, zeroBuf.Length);
         }
+        long alignedEnd = (diskSizeBytes / zeroBuf.Length) * zeroBuf.Length;
+        if (alignedEnd >= 2L * zeroBuf.Length) {
+          WriteAt(hDisk, alignedEnd - 2L * zeroBuf.Length, zeroBuf, zeroBuf.Length);
+          WriteAt(hDisk, alignedEnd - 1L * zeroBuf.Length, zeroBuf, zeroBuf.Length);
+        }
+
+        int maxRunBlocks = (int)Math.Max(1, Math.Min(8, (8 * 1024 * 1024) / cbBlock));
+        byte[] buf = new byte[maxRunBlocks * cbBlock];
+        long totalBytes = totalBlocks * cbBlock;
+        long writtenBytes = 0;
+        long sinceFlush = 0;
+        int lastReportedPct = -1;
+
+        for (uint i = 0; i < cBlocks; ) {
+          uint entry = map[i];
+          long physOff = (long)i * cbBlock;
+          if (entry >= 0xFFFFFFFE || physOff + cbBlock > diskSizeBytes) {
+            i++;
+            continue;
+          }
+
+          uint startBlock = i;
+          int runBlocks = 0;
+          while (runBlocks < maxRunBlocks && startBlock + (uint)runBlocks < cBlocks) {
+            uint nextIdx = startBlock + (uint)runBlocks;
+            uint nextEntry = map[nextIdx];
+            long nextPhysOff = (long)nextIdx * cbBlock;
+            if (nextEntry >= 0xFFFFFFFE || nextPhysOff + cbBlock > diskSizeBytes) break;
+
+            long vdiOff = (long)offData + (long)nextEntry * cbBlock;
+            vdi.Seek(vdiOff, SeekOrigin.Begin);
+            int dstOff = runBlocks * (int)cbBlock;
+            int got = 0;
+            while (got < (int)cbBlock) {
+              int r = vdi.Read(buf, dstOff + got, (int)cbBlock - got);
+              if (r <= 0) throw new IOException("Unexpected EOF reading VDI block " + nextIdx);
+              got += r;
+            }
+            runBlocks++;
+          }
+
+          i = startBlock + (uint)runBlocks;
+          int writeLen = runBlocks * (int)cbBlock;
+          WriteAt(hDisk, (long)startBlock * cbBlock, buf, writeLen);
+          writtenBytes += writeLen;
+          sinceFlush += writeLen;
+
+          if (sinceFlush >= 64L * 1024 * 1024) {
+            FlushFileBuffers(hDisk);
+            sinceFlush = 0;
+          }
+
+          int pct = totalBytes > 0 ? (int)((writtenBytes * 100L) / totalBytes) : 100;
+          if (onProgress != null && (pct >= lastReportedPct + 2 || writtenBytes == totalBytes)) {
+            lastReportedPct = pct;
+            onProgress(pct, writtenBytes, totalBytes);
+          }
+        }
+
+        FlushFileBuffers(hDisk);
+        return writtenBytes;
       }
     }
-    if ($matches.Count -eq 0) { return $null }
-    if ($matches.Count -gt 1 -and $pnpSerial) {
-      $exact = $matches | Where-Object { $_.Serial -and ($pnpSerial -like "*$($_.Serial)*" -or $_.Serial -like "*$pnpSerial*") } | Select-Object -First 1
-      if ($exact) { return $exact }
-    }
-    return $matches[0]
-  } catch {
-    return $null
   }
 }
+'@
+  }
 
-function Attach-UsbToRunningVm([string]$vmName, $usbInfo) {
-  # Trigger a 2s software USB reconnect so VirtualBox's VBoxUSBMon usbfilter captures the Busy USB drive
-  if ($usbInfo.ParentPnp) {
-    Write-Info "Reconnecting $($usbInfo.Product) so VirtualBox captures it cleanly..."
-    Disable-PnpDevice -InstanceId $usbInfo.ParentPnp -Confirm:$false -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
-    Enable-PnpDevice -InstanceId $usbInfo.ParentPnp -Confirm:$false -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 3
-  }
-  for ($try = 0; $try -lt 8; $try++) {
-    $raw = (& $VbmPath list usbhost 2>$null) -join "`n"
-    $blocks = $raw -split "(?m)^UUID:\s+" | Select-Object -Skip 1
-    $targetUuid = $null
-    foreach ($b in $blocks) {
-      $uuid = ($b -split "`r?`n")[0].Trim()
-      $bVid = if ($b -match 'VendorId:\s+0x([0-9a-fA-F]{4})') { $Matches[1].ToLower() } else { '' }
-      $bPid = if ($b -match 'ProductId:\s+0x([0-9a-fA-F]{4})') { $Matches[1].ToLower() } else { '' }
-      $bSer = if ($b -match 'SerialNumber:\s+(.+)') { $Matches[1].Trim() } else { '' }
-      $bState = if ($b -match 'Current State:\s+(.+)') { $Matches[1].Trim() } else { '' }
-      if ($bVid -eq $usbInfo.Vid -and $bPid -eq $usbInfo.Pid) {
-        if ($usbInfo.Serial -and $bSer -and $bSer -ne $usbInfo.Serial) { continue }
-        if ($bState -eq 'Captured') { return $true }
-        $targetUuid = $uuid
-        break
-      }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $state = @{ warnedSlow = $false }
+  $callback = [Action[int, long, long]]{
+    param($pct, $done, $tot)
+    $dMB = [math]::Round($done / 1MB)
+    $tMB = [math]::Round($tot / 1MB)
+    $elapsed = [math]::Max(0.1, $sw.Elapsed.TotalSeconds)
+    $mbps = [math]::Round(($done / 1MB) / $elapsed, 1)
+    $remMB = ($tot - $done) / 1MB
+    $etaStr = if ($mbps -gt 0.05 -and $remMB -gt 0) {
+      $etaSec = [int][math]::Round($remMB / $mbps)
+      if ($etaSec -ge 60) { ", ~$([math]::Round($etaSec / 60, 1))m left" } else { ", ~${etaSec}s left" }
+    } else { "" }
+    Write-Host ("  [..] Flashing USB: {0}% ({1} / {2} MB @ {3} MB/s{4})" -f $pct, $dMB, $tMB, $mbps, $etaStr) -ForegroundColor Gray
+    if (-not $state.warnedSlow -and $elapsed -ge 15 -and $mbps -lt 3.0) {
+      $state.warnedSlow = $true
+      Write-Warn "This USB flash drive has a slow sustained write speed (~$mbps MB/s). Flashing will still complete reliably; a USB 3.0 drive or USB SSD is much faster."
     }
-    if ($targetUuid) {
-      & $VbmPath controlvm $vmName usbattach $targetUuid 2>$null | Out-Null
-      if ($LASTEXITCODE -eq 0) { return $true }
-    }
-    Start-Sleep -Seconds 1
   }
-  return $false
+  $bytesWritten = [VdiFlasher]::Flash($vdiPath, $diskNumber, $diskSizeBytes, $callback)
+  $sw.Stop()
+  $mbWritten = [math]::Round($bytesWritten / 1MB, 1)
+  $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+  Write-Ok "Flashed $mbWritten MB to Disk $diskNumber in ${secs}s."
 }
 
 function Get-VmResources {
@@ -755,7 +866,7 @@ if (-not $TestMode -and $TargetDisk.Number -ge 0) {
         $SkipDrivers = $true
         Write-Info 'Auto-enabling --skip-drivers to reduce writes and prevent flash-drive I/O errors.'
       }
-      Write-Info 'Will use VirtualBox USB 3.0 passthrough so Windows cannot interfere with disk writes.'
+      Write-Info 'Will install to a fast local VDI first, then sparse-flash directly to the USB drive (most reliable).'
     }
   } catch {}
 }
@@ -818,8 +929,7 @@ if (-not (Test-Path $VbmPath)) {
 # Step 5: Build helper ISO, fetch Alpine rescue ISO & prepare target disk
 $disabledAutomount = $false
 $diskSetOffline    = $false
-$useUsbPassthrough = $false
-$usbTarget         = $null
+$useVdiFlash       = $false
 Write-Step 5 $totalSteps 'Preparing helper disc, Alpine rescue ISO, and target disk'
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 # Clean up any leftover temp VMs/DVD locks from a previous interrupted run
@@ -866,40 +976,55 @@ if ($TestMode) {
 
   if ($FixOnly) {
     Write-Info "FIX-ONLY: Keeping existing partitions on Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName))."
-  } else {
-    Write-Info "Wiping Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName))..."
-    if ($verifyDisk.IsOffline) { Set-Disk -Number $verifyDisk.Number -IsOffline $false }
-    if ($verifyDisk.PartitionStyle -ne 'RAW') {
-      Clear-Disk -Number $verifyDisk.Number -RemoveData -RemoveOEM -Confirm:$false
-    }
-  }
-
-  if ($isRemovableFlash) {
-    $usbTarget = Find-VBoxUsbDevice -diskNumber $verifyDisk.Number
-    if ($usbTarget) {
-      $useUsbPassthrough = $true
-      Write-Ok "Matched USB device for direct passthrough: $($usbTarget.Product) (VID:$($usbTarget.Vid) PID:$($usbTarget.Pid))."
-    }
-  }
-
-  if (-not $useUsbPassthrough) {
     try {
       Set-Disk -Number $verifyDisk.Number -IsOffline $true -ErrorAction Stop
       $diskSetOffline = $true
       Write-Ok "Disk $($verifyDisk.Number) set offline for exclusive VM access."
     } catch {
-      $isRemovableFlash = $true
-      $usbTarget = Find-VBoxUsbDevice -diskNumber $verifyDisk.Number
-      if ($usbTarget) {
-        $useUsbPassthrough = $true
-        Write-Ok "Removable drive switched to direct USB 3.0 passthrough: $($usbTarget.Product) (VID:$($usbTarget.Vid) PID:$($usbTarget.Pid))."
-      } else {
-        Write-Warn "Removable flash drive cannot be set offline in Windows ($($_.Exception.Message.Trim()))."
-        Write-Info 'Temporarily disabling Windows automount (mountvol /N) — please do not plug/unplug other USB drives until Step 8 finishes.'
-        & mountvol /N 2>$null | Out-Null
-        $disabledAutomount = $true
-        Write-Ok "Disk $($verifyDisk.Number) ready for VM access (automount paused)."
+      Write-Warn "Removable flash drive cannot be set offline in Windows ($($_.Exception.Message.Trim()))."
+      Write-Info 'Temporarily disabling Windows automount (mountvol /N) — please do not plug/unplug other USB drives until Step 8 finishes.'
+      & mountvol /N 2>$null | Out-Null
+      $disabledAutomount = $true
+      Write-Ok "Disk $($verifyDisk.Number) ready for VM access (automount paused)."
+    }
+  } else {
+    if (-not $isRemovableFlash) {
+      Write-Info "Wiping Disk $($verifyDisk.Number) ($($verifyDisk.FriendlyName))..."
+      if ($verifyDisk.IsOffline) { Set-Disk -Number $verifyDisk.Number -IsOffline $false }
+      if ($verifyDisk.PartitionStyle -ne 'RAW') {
+        Clear-Disk -Number $verifyDisk.Number -RemoveData -RemoveOEM -Confirm:$false
       }
+      try {
+        Set-Disk -Number $verifyDisk.Number -IsOffline $true -ErrorAction Stop
+        $diskSetOffline = $true
+        Write-Ok "Disk $($verifyDisk.Number) wiped and set offline for exclusive VM access."
+      } catch {
+        $isRemovableFlash = $true
+        Write-Warn "Removable media cannot be set offline in Windows ($($_.Exception.Message.Trim()))."
+      }
+    }
+
+    if ($isRemovableFlash) {
+      $useVdiFlash = $true
+      $tempRoot = [IO.Path]::GetPathRoot($WorkDir)
+      $driveInfo = Get-PSDrive -Name ($tempRoot.TrimEnd('\').TrimEnd(':')) -ErrorAction SilentlyContinue
+      if ($driveInfo) {
+        $freeGB = [math]::Round($driveInfo.Free / 1GB, 1)
+        if ($freeGB -lt 12) {
+          throw "Need at least 12 GB free on $tempRoot to stage the removable USB install (only $freeGB GB free)."
+        } elseif ($freeGB -lt 16) {
+          Write-Warn "Only $freeGB GB free on $tempRoot — large distros may need ~10-14 GB temporarily."
+        }
+      }
+      $ErrorActionPreference = 'Continue'
+      & $VbmPath closemedium disk $FlashVdi --delete 2>$null | Out-Null
+      $ErrorActionPreference = 'Stop'
+      if (Test-Path $FlashVdi) { Remove-Item $FlashVdi -Force }
+      $flashSizeMB = [int][math]::Floor($verifyDisk.Size / 1MB)
+      Write-Info "Creating dynamic staging VDI (${flashSizeMB} MB) at $FlashVdi..."
+      & $VbmPath createmedium disk --filename $FlashVdi --size $flashSizeMB --format VDI --variant Standard | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'Failed to create staging VDI disk.' }
+      Write-Ok "Removable flash drive will install to fast local VDI first, then sparse-flash directly to Disk $($verifyDisk.Number)."
     }
   }
 }
@@ -936,39 +1061,26 @@ Write-Info "Allocating installer VM: $($res.RamMB) MB RAM, $($res.Cpus) CPU(s), 
   --graphicscontroller vmsvga --vram $($res.VramMB) --nic1 nat --audio-enabled off `
   --usb-xhci on --mouse usbtablet --boot1 dvd --boot2 disk --boot3 none --boot4 none | Out-Null
 & $VbmPath storagectl $VmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache on | Out-Null
-if ($useUsbPassthrough) {
-  $ufArgs = @('usbfilter', 'add', '0', '--target', $VmName, '--name', 'TargetUSB', '--vendorid', $usbTarget.Vid, '--productid', $usbTarget.Pid)
-  if ($usbTarget.Serial) { $ufArgs += @('--serialnumber', $usbTarget.Serial) }
-  & $VbmPath @ufArgs | Out-Null
+if ($TestMode) {
+  $diskMedium = $TestVdi
+} elseif ($useVdiFlash) {
+  $diskMedium = $FlashVdi
 } else {
-  if ($TestMode) {
-    $diskMedium = $TestVdi
-  } else {
-    $diskMedium = "$VmDir\ssd-raw.vmdk"
-    $ErrorActionPreference = 'Continue'
-    & $VbmPath closemedium disk $diskMedium --delete 2>$null | Out-Null
-    $ErrorActionPreference = 'Stop'
-    if (Test-Path $diskMedium) { Remove-Item $diskMedium -Force }
-    & $VbmPath createmedium disk --filename $diskMedium --format VMDK --variant RawDisk `
-      --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to create raw disk pointer for VirtualBox.' }
-  }
-  & $VbmPath storageattach $VmName --storagectl SATA --port 0 --device 0 --type hdd --medium $diskMedium | Out-Null
+  $diskMedium = "$VmDir\ssd-raw.vmdk"
+  $ErrorActionPreference = 'Continue'
+  & $VbmPath closemedium disk $diskMedium --delete 2>$null | Out-Null
+  $ErrorActionPreference = 'Stop'
+  if (Test-Path $diskMedium) { Remove-Item $diskMedium -Force }
+  & $VbmPath createmedium disk --filename $diskMedium --format VMDK --variant RawDisk `
+    --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Failed to create raw disk pointer for VirtualBox.' }
 }
+& $VbmPath storageattach $VmName --storagectl SATA --port 0 --device 0 --type hdd --medium $diskMedium | Out-Null
 & $VbmPath storageattach $VmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $IsoPath | Out-Null
 & $VbmPath storageattach $VmName --storagectl SATA --port 2 --device 0 --type dvddrive --medium $FixIso | Out-Null
 
 & $VbmPath startvm $VmName --type gui | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Failed to start VirtualBox VM.' }
-if ($useUsbPassthrough) {
-  Start-Sleep -Seconds 2
-  $attached = Attach-UsbToRunningVm -vmName $VmName -usbInfo $usbTarget
-  if ($attached) {
-    Write-Ok "Attached USB device ($($usbTarget.Product)) directly to VM via USB 3.0 passthrough."
-  } else {
-    Write-Warn "USB filter active for $($usbTarget.Product). If not visible in Linux, unplug and replug the USB drive once."
-  }
-}
 Write-Ok "VM running ($($res.RamMB) MB RAM, $($res.Cpus) CPU(s), $($res.VramMB) MB VRAM, UEFI mode)."
 
 Write-Host ''
@@ -1011,7 +1123,7 @@ if ($hasAlpine) {
 
   $fixRes = Get-VmResources
   Write-Info "Allocating Phase 2 rescue VM: $($fixRes.FixRamMB) MB RAM, $($fixRes.FixCpus) CPU(s) ($([math]::Round($fixRes.FreeMB / 1024, 1)) GB free on host)."
-  $fixDisk = if ($TestMode) { $TestVdi } else { "$FixVmDir\ssd-raw.vmdk" }
+  $fixDisk = if ($TestMode) { $TestVdi } elseif ($useVdiFlash) { $FlashVdi } else { "$FixVmDir\ssd-raw.vmdk" }
   & $VbmPath createvm --name $FixVmName --ostype Linux_64 --register | Out-Null
   & $VbmPath modifyvm $FixVmName --firmware efi --memory $($fixRes.FixRamMB) --cpus $($fixRes.FixCpus) --ioapic on `
     --graphicscontroller vmsvga --vram 16 --nic1 nat --nictype1 virtio --usb-xhci on --audio-enabled off `
@@ -1019,33 +1131,23 @@ if ($hasAlpine) {
     --uart1 0x3F8 4 --uartmode1 file $SerialLog | Out-Null
 
   & $VbmPath storagectl $FixVmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache on | Out-Null
-  if ($useUsbPassthrough) {
-    $ufArgs = @('usbfilter', 'add', '0', '--target', $FixVmName, '--name', 'TargetUSB', '--vendorid', $usbTarget.Vid, '--productid', $usbTarget.Pid)
-    if ($usbTarget.Serial) { $ufArgs += @('--serialnumber', $usbTarget.Serial) }
-    & $VbmPath @ufArgs | Out-Null
-  } else {
-    if (-not $TestMode) {
-      $ErrorActionPreference = 'Continue'
-      & $VbmPath closemedium disk $fixDisk --delete 2>$null | Out-Null
-      if (Test-Path $fixDisk) { Remove-Item $fixDisk -Force }
-      & $VbmPath createmedium disk --filename $fixDisk --format VMDK --variant RawDisk `
-        --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
-      if ($LASTEXITCODE -ne 0) {
-        Write-Warn 'Could not attach raw disk to headless fix VM.'
-      }
+  if (-not $TestMode -and -not $useVdiFlash) {
+    $ErrorActionPreference = 'Continue'
+    & $VbmPath closemedium disk $fixDisk --delete 2>$null | Out-Null
+    if (Test-Path $fixDisk) { Remove-Item $fixDisk -Force }
+    & $VbmPath createmedium disk --filename $fixDisk --format VMDK --variant RawDisk `
+      --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      Write-Warn 'Could not attach raw disk to headless fix VM.'
     }
-    & $VbmPath storageattach $FixVmName --storagectl SATA --port 0 --device 0 --type hdd --medium $fixDisk | Out-Null
   }
+  & $VbmPath storageattach $FixVmName --storagectl SATA --port 0 --device 0 --type hdd --medium $fixDisk | Out-Null
   & $VbmPath storageattach $FixVmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $AlpineIso | Out-Null
   & $VbmPath storageattach $FixVmName --storagectl SATA --port 2 --device 0 --type dvddrive --medium $FixIso | Out-Null
 
   Write-Info 'Starting headless Alpine rescue VM (streaming live log below)...'
   & $VbmPath startvm $FixVmName --type headless | Out-Null
   if ($LASTEXITCODE -eq 0) {
-    if ($useUsbPassthrough) {
-      Start-Sleep -Seconds 2
-      [void](Attach-UsbToRunningVm -vmName $FixVmName -usbInfo $usbTarget)
-    }
     $seenLen = 0
     $deadline = (Get-Date).AddMinutes(10)
     Start-Sleep -Seconds 3
@@ -1157,6 +1259,33 @@ if ($TestMode) {
     Write-Ok "Kept $TestVdi for GUI boot verification."
   }
 } else {
+  if ($useVdiFlash) {
+    $flashTarget = Get-Disk -Number $verifyDisk.Number -ErrorAction Stop
+    if ($flashTarget.IsBoot -or $flashTarget.IsSystem -or $flashTarget.FriendlyName -ne $verifyDisk.FriendlyName -or [int64]$flashTarget.Size -ne [int64]$verifyDisk.Size) {
+      throw 'Target USB disk identity changed before flashing! Aborting for safety.'
+    }
+    Write-Info "Preparing Disk $($flashTarget.Number) ($($flashTarget.FriendlyName)) for direct sparse flash..."
+    if ($flashTarget.IsOffline) { Set-Disk -Number $flashTarget.Number -IsOffline $false }
+    if ($flashTarget.PartitionStyle -ne 'RAW') {
+      Clear-Disk -Number $flashTarget.Number -RemoveData -RemoveOEM -Confirm:$false
+    }
+    & mountvol /N 2>$null | Out-Null
+    $disabledAutomount = $true
+    Write-Info 'Writing installed Linux system to USB flash drive (only allocated blocks are copied)...'
+    Write-VdiToPhysicalDisk -vdiPath $FlashVdi -diskNumber $flashTarget.Number -diskSizeBytes $flashTarget.Size
+
+    $ErrorActionPreference = 'Continue'
+    & $VbmPath closemedium disk $FlashVdi --delete 2>$null | Out-Null
+    $ErrorActionPreference = 'Stop'
+    Remove-Item $FlashVdi -Force -ErrorAction SilentlyContinue
+    Write-Ok 'Temporary staging VDI deleted.'
+
+    & mountvol /E 2>$null | Out-Null
+    $disabledAutomount = $false
+    Write-Ok 'Re-enabled Windows automount (mountvol /E).'
+    Update-Disk -Number $flashTarget.Number -ErrorAction SilentlyContinue
+  }
+
   if ($disabledAutomount) {
     & mountvol /E 2>$null | Out-Null
     $disabledAutomount = $false

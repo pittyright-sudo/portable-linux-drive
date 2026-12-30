@@ -15,7 +15,7 @@
         <div>
           <div class="brand-title">
             Portable Linux Builder
-            <span id="versionBadge" class="badge badge-muted">v2.0.2</span>
+            <span id="versionBadge" class="badge badge-muted">v2.0.3</span>
           </div>
           <div class="brand-sub">Plug-and-play UEFI Linux drives — your Windows drive stays untouched</div>
         </div>
@@ -71,6 +71,10 @@
                 <input type="checkbox" id="showNonUsbChk" />
                 <span>Show non-USB secondary drives (advanced)</span>
               </label>
+
+              <div class="info-pill info-pill-blue" style="margin-top:8px;">
+                Tip: Plug into a <strong>USB 3.0/3.2 port</strong> (blue, red, or USB-C) to avoid slow speeds or write errors.
+              </div>
             </div>
 
             <div id="testDriveArea" class="hidden">
@@ -170,7 +174,7 @@
             </div>
             <div class="vm-guide-steps">
               <label class="guide-step"><input type="checkbox" /><span><strong>1.</strong> Boot the live desktop &amp; click <strong>Install</strong></span></label>
-              <label class="guide-step"><input type="checkbox" /><span><strong>2.</strong> Pick <strong>Erase disk</strong> on <code>VBOX HARDDISK</code> <em>(keep default btrfs/ext4; leave LVM &amp; Encryption off)</em></span></label>
+              <label class="guide-step"><input type="checkbox" /><span><strong>2.</strong> Pick <strong>Erase disk</strong> on the only disk shown (<code>VBOX HARDDISK</code> or your USB drive; <em>keep default btrfs/ext4, leave LVM &amp; Encryption off</em>)</span></label>
               <label class="guide-step"><input type="checkbox" /><span><strong>3.</strong> Create your user &amp; wait for installation to finish</span></label>
               <label class="guide-step"><input type="checkbox" /><span><strong>4.</strong> <strong>Uncheck "Restart now"</strong> &amp; <strong>Shut Down</strong> the VM — Phase 2 starts automatically!</span></label>
             </div>
