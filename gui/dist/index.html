@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Portable Linux Builder</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">&gt;_</div>
+        <div>
+          <div class="brand-title">
+            Portable Linux Builder
+            <span id="versionBadge" class="badge badge-muted">v2.0.0</span>
+          </div>
+          <div class="brand-sub">Plug-and-play UEFI Linux drives — your Windows drive stays untouched</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="updateBtn" class="btn btn-update" title="Check GitHub Releases for a newer version">
+          <span class="update-dot" id="updateDot"></span>
+          <span id="updateBtnText">Check for updates</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Toast / Status Strip -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- MAIN CONTENT -->
+    <main class="content">
+      <!-- ==================== SETUP VIEW ==================== -->
+      <section id="setupView" class="view">
+        <!-- Mode Switcher -->
+        <div class="mode-bar">
+          <button class="mode-pill active" data-mode="full">
+            <strong>Full Build</strong>
+            <span>Erase USB &amp; install Linux</span>
+          </button>
+          <button class="mode-pill" data-mode="fixOnly">
+            <strong>Fix-Only (Phase 2)</strong>
+            <span>Re-run portability fix only</span>
+          </button>
+          <button class="mode-pill" data-mode="testMode">
+            <strong>Safe Test Mode</strong>
+            <span>Virtual .vdi — no real drive</span>
+          </button>
+        </div>
+
+        <div class="grid-two">
+          <!-- Card 1: Target Drive -->
+          <div class="card" id="driveCard">
+            <div class="card-head">
+              <h2>1. Target Drive</h2>
+              <button id="refreshDrivesBtn" class="btn btn-ghost btn-sm">Refresh</button>
+            </div>
+
+            <div id="realDriveArea">
+              <select id="driveSelect" class="select-input">
+                <option value="">Scanning drives...</option>
+              </select>
+
+              <div id="driveMeta" class="meta-box hidden"></div>
+
+              <label class="checkbox-row">
+                <input type="checkbox" id="showNonUsbChk" />
+                <span>Show non-USB secondary drives (advanced)</span>
+              </label>
+            </div>
+
+            <div id="testDriveArea" class="hidden">
+              <div class="info-pill info-pill-blue">
+                Uses a temporary expandable <code>test-ssd.vdi</code> in <code>%TEMP%</code>. Zero physical drives touched.
+              </div>
+              <label class="field-label" for="testSizeInput">Virtual Disk Size (GB)</label>
+              <input id="testSizeInput" type="number" min="16" max="256" value="32" class="text-input" />
+            </div>
+          </div>
+
+          <!-- Card 2: Linux ISO -->
+          <div class="card" id="isoCard">
+            <div class="card-head">
+              <h2>2. Linux ISO Image</h2>
+              <button id="browseIsoBtn" class="btn btn-secondary btn-sm">Browse…</button>
+            </div>
+
+            <div id="isoArea">
+              <div id="isoDropzone" class="iso-box">
+                <div id="isoEmpty" class="iso-empty">
+                  <div class="iso-empty-title">No ISO selected</div>
+                  <div class="iso-empty-sub">Click Browse to pick a Linux .iso (Ubuntu, CachyOS, Mint, Nobara…)</div>
+                </div>
+                <div id="isoSelected" class="iso-selected hidden">
+                  <div id="isoName" class="iso-name"></div>
+                  <div id="isoDetails" class="iso-details"></div>
+                </div>
+              </div>
+              <div id="checksumPill" class="checksum-pill hidden"></div>
+            </div>
+
+            <div id="isoSkippedArea" class="hidden">
+              <div class="info-pill info-pill-blue">
+                Skipped in <strong>Fix-Only</strong> mode — your existing Linux installation on the selected drive will be kept intact.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Card 3: Options & Host Resources -->
+        <div class="card">
+          <div class="card-head">
+            <h2>3. Options &amp; Adaptive VM Resources</h2>
+            <span id="hostPill" class="badge badge-blue">Detecting hardware…</span>
+          </div>
+
+          <div class="options-row">
+            <label class="checkbox-row">
+              <input type="checkbox" id="skipDriversChk" />
+              <span>Skip extra driver downloads in Phase 2 (faster &amp; safer on slow USB flash drives)</span>
+            </label>
+          </div>
+
+          <div id="resourceSummary" class="resource-strip"></div>
+          <div id="bitlockerNote" class="info-pill info-pill-amber hidden"></div>
+        </div>
+
+        <!-- Action Footer -->
+        <div class="action-bar">
+          <div class="safety-note">
+            Your internal Windows drive is hidden and never attached to the VM.
+          </div>
+          <button id="startBtn" class="btn btn-primary btn-lg" disabled>
+            Start Build
+          </button>
+        </div>
+      </section>
+
+      <!-- ==================== PROGRESS VIEW ==================== -->
+      <section id="progressView" class="view hidden">
+        <div class="card">
+          <div class="progress-head">
+            <h2 id="progressTitle" class="progress-title">Building Portable Linux Drive…</h2>
+            <div class="task-progress-wrap">
+              <div class="task-progress-meta">
+                <span id="taskProgressLabel">Initializing…</span>
+                <span id="taskProgressPct">0%</span>
+              </div>
+              <div class="task-progress-track">
+                <div id="taskProgressFill" class="task-progress-fill indeterminate" style="width: 12%"></div>
+              </div>
+            </div>
+            <span id="stepBadge" class="badge badge-blue">Starting</span>
+          </div>
+
+          <div id="phaseCallout" class="callout hidden"></div>
+
+          <!-- Interactive Guided Nudge for Step 6 (VM Install) -->
+          <div id="vmGuideCard" class="vm-guide hidden">
+            <div class="vm-guide-head">
+              <div>
+                <span class="badge badge-amber">YOUR TURN IN VIRTUALBOX</span>
+                <strong class="vm-guide-title">Install Linux in the VirtualBox window</strong>
+              </div>
+              <button id="focusVboxBtn" class="btn btn-amber btn-sm">Bring VirtualBox to Front</button>
+            </div>
+            <div class="vm-guide-steps">
+              <label class="guide-step"><input type="checkbox" /><span><strong>1.</strong> Boot the live desktop &amp; click <strong>Install</strong></span></label>
+              <label class="guide-step"><input type="checkbox" /><span><strong>2.</strong> Pick <strong>Erase disk</strong> on <code>VBOX HARDDISK</code> <em>(keep default btrfs/ext4; leave LVM &amp; Encryption off)</em></span></label>
+              <label class="guide-step"><input type="checkbox" /><span><strong>3.</strong> Create your user &amp; wait for installation to finish</span></label>
+              <label class="guide-step"><input type="checkbox" /><span><strong>4.</strong> <strong>Uncheck "Restart now"</strong> &amp; <strong>Shut Down</strong> the VM — Phase 2 starts automatically!</span></label>
+            </div>
+          </div>
+
+          <div class="stepper" id="stepper">
+            <div class="step-item" data-step="1"><span class="step-num">1</span><span>Target Drive</span></div>
+            <div class="step-item" data-step="2"><span class="step-num">2</span><span>ISO &amp; Checksum</span></div>
+            <div class="step-item" data-step="3"><span class="step-num">3</span><span>Virtualization</span></div>
+            <div class="step-item" data-step="4"><span class="step-num">4</span><span>VirtualBox</span></div>
+            <div class="step-item" data-step="5"><span class="step-num">5</span><span>Rescue ISO &amp; Disk</span></div>
+            <div class="step-item" data-step="6"><span class="step-num">6</span><span>Install Linux (VM)</span></div>
+            <div class="step-item" data-step="7"><span class="step-num">7</span><span>Headless Fix</span></div>
+            <div class="step-item" data-step="8"><span class="step-num">8</span><span>Cleanup &amp; Finish</span></div>
+          </div>
+        </div>
+
+        <!-- Live Log Drawer -->
+        <div class="card log-card">
+          <div class="card-head">
+            <h2>Live Output</h2>
+            <div class="btn-group">
+              <button id="copyLogBtn" class="btn btn-ghost btn-sm">Copy Log</button>
+              <button id="openLogDirBtn" class="btn btn-ghost btn-sm">Open Log Folder</button>
+            </div>
+          </div>
+          <pre id="logOutput" class="log-console"></pre>
+        </div>
+      </section>
+
+      <!-- ==================== FINISH VIEW ==================== -->
+      <section id="finishView" class="view hidden">
+        <div id="finishBanner" class="finish-banner finish-ok">
+          <div id="finishHeading" class="finish-heading">All Done! Your Portable Linux Drive Is Ready</div>
+          <div id="finishSub" class="finish-sub">Plug it into any UEFI PC, tap the boot menu key at power-on, and choose your USB drive.</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Boot Menu Keys</h2>
+          </div>
+          <div class="boot-grid">
+            <div class="boot-tile"><strong>F12</strong><span>Dell · Lenovo · Gigabyte</span></div>
+            <div class="boot-tile"><strong>F11</strong><span>MSI · ASRock</span></div>
+            <div class="boot-tile"><strong>F9</strong><span>HP</span></div>
+            <div class="boot-tile"><strong>F8</strong><span>ASUS</span></div>
+          </div>
+          <p class="hint-text">
+            Always click <strong>Cancel</strong> if Windows asks to format the Linux partition. If a PC blocks booting, disable <strong>Secure Boot</strong> in its BIOS.
+          </p>
+        </div>
+
+        <div id="testFinishActions" class="card hidden">
+          <div class="card-head">
+            <h2>Test Mode Verification</h2>
+          </div>
+          <p class="hint-text">Boot the finished virtual disk in a fresh UEFI VM with <strong>no ISO attached</strong> to verify it starts cleanly on its own.</p>
+          <div class="btn-group">
+            <button id="testBootBtn" class="btn btn-primary">Test-Boot in UEFI VM</button>
+            <button id="deleteVdiBtn" class="btn btn-danger">Delete Test VDI</button>
+          </div>
+        </div>
+
+        <div class="action-bar">
+          <button id="finishOpenLogBtn" class="btn btn-secondary">Open Log Folder</button>
+          <button id="backToSetupBtn" class="btn btn-primary">Start Another Build</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ==================== ERASE CONFIRM MODAL ==================== -->
+  <div id="eraseModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3 class="modal-title-danger">Confirm Permanent Drive Erase</h3>
+      <p class="modal-text">All data on the drive below will be <strong>permanently deleted</strong>. Your internal Windows drive will not be touched.</p>
+      <div id="eraseSummary" class="meta-box"></div>
+      <label class="field-label" for="eraseInput">Type <strong>ERASE</strong> to confirm:</label>
+      <input id="eraseInput" type="text" class="text-input" placeholder="ERASE" autocomplete="off" />
+      <div class="modal-actions">
+        <button id="cancelEraseBtn" class="btn btn-secondary">Cancel</button>
+        <button id="confirmEraseBtn" class="btn btn-danger" disabled>Erase &amp; Start Build</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

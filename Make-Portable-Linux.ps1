@@ -17,10 +17,14 @@ param(
   [switch]$TestMode,
   [int]$TestDiskSizeGB = 32,
   [switch]$FixOnly,
-  [switch]$SkipDrivers
+  [switch]$SkipDrivers,
+  [int]$DiskNumber = -1,
+  [string]$IsoFile = '',
+  [switch]$AutoConfirm,
+  [switch]$NoPause
 )
 
-$AppVersion = '1.5'
+$AppVersion = '2.0.0'
 $ErrorActionPreference = 'Stop'
 $ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Launcher   = Join-Path $ScriptDir 'Make-Portable-Linux.bat'
@@ -45,7 +49,7 @@ $VbmPath     = 'C:\Program Files\Oracle\VirtualBox\VBoxManage.exe'
 
 # ---------------- UI Helpers ----------------
 function Write-Banner {
-  Clear-Host
+  if (-not $NoPause) { Clear-Host }
   Write-Host '================================================================' -ForegroundColor Cyan
   Write-Host "         PORTABLE LINUX SSD BUILDER  v$AppVersion (Auto Mode)          " -ForegroundColor Cyan
   Write-Host '================================================================' -ForegroundColor Cyan
@@ -576,32 +580,46 @@ if (-not $resuming) {
     Write-Host ''
 
     $choice = 0
-    while ($choice -lt 1 -or $choice -gt $candidates.Count) {
-      $raw = Read-Host "  Enter drive number to use (1-$($candidates.Count))"
-      [void][int]::TryParse($raw, [ref]$choice)
+    if ($DiskNumber -ge 0) {
+      $matched = $candidates | Where-Object { $_.Number -eq $DiskNumber } | Select-Object -First 1
+      if (-not $matched) { throw "Disk $DiskNumber was not found among eligible non-system drives." }
+      $TargetDisk = $matched
+      Write-Ok "Selected (CLI/GUI): Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName)"
+    } else {
+      while ($choice -lt 1 -or $choice -gt $candidates.Count) {
+        $raw = Read-Host "  Enter drive number to use (1-$($candidates.Count))"
+        [void][int]::TryParse($raw, [ref]$choice)
+      }
+      $TargetDisk = $candidates[$choice - 1]
+      Write-Ok "Selected: Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName)"
     }
-    $TargetDisk = $candidates[$choice - 1]
-    Write-Ok "Selected: Disk $($TargetDisk.Number) - $($TargetDisk.FriendlyName)"
   }
 
   # Step 2: ISO selection (skipped in -FixOnly)
   if (-not $FixOnly) {
     Write-Step 2 $totalSteps 'Select the Linux ISO file'
-    Write-Info 'Opening file picker (defaulting to Downloads)...'
-    $IsoPath = Select-IsoFile
-    if (-not $IsoPath) {
-      $manual = (Read-Host '  No file picked. Paste full ISO path (or press Enter to cancel)').Trim().Trim('"')
-      if (-not $manual -or -not (Test-Path $manual)) {
-        Write-Warn 'Cancelled - no ISO selected.'
+    if ($IsoFile -and (Test-Path $IsoFile)) {
+      $IsoPath = $IsoFile
+      Write-Ok "Selected ISO (CLI/GUI): $IsoPath"
+    } else {
+      Write-Info 'Opening file picker (defaulting to Downloads)...'
+      $IsoPath = Select-IsoFile
+      if (-not $IsoPath) {
+        $manual = (Read-Host '  No file picked. Paste full ISO path (or press Enter to cancel)').Trim().Trim('"')
+        if (-not $manual -or -not (Test-Path $manual)) {
+          Write-Warn 'Cancelled - no ISO selected.'
+          exit 0
+        }
+        $IsoPath = $manual
+      }
+      Write-Ok "Selected ISO: $IsoPath"
+    }
+    if (-not $AutoConfirm) {
+      if (-not (Test-IsoChecksum $IsoPath)) {
+        Write-Warn 'Cancelled due to ISO checksum mismatch.'
+        try { Stop-Transcript | Out-Null } catch {}
         exit 0
       }
-      $IsoPath = $manual
-    }
-    Write-Ok "Selected ISO: $IsoPath"
-    if (-not (Test-IsoChecksum $IsoPath)) {
-      Write-Warn 'Cancelled due to ISO checksum mismatch.'
-      try { Stop-Transcript | Out-Null } catch {}
-      exit 0
     }
   } else {
     Write-Step 2 $totalSteps 'Select the Linux ISO file (skipped - FIX-ONLY mode)'
@@ -635,11 +653,15 @@ if (-not $resuming) {
     Write-Host '  ALL DATA ON THE SELECTED DRIVE WILL BE PERMANENTLY DELETED!' -ForegroundColor Red
     Write-Host '  After this, everything runs automatically until the VM opens.' -ForegroundColor Green
     Write-Host '  ===============================================================' -ForegroundColor Red
-    $confirm = (Read-Host '  Type ERASE to start (anything else cancels)').Trim()
-    if ($confirm -cne 'ERASE') {
-      Write-Warn 'Cancelled by user. Nothing was changed.'
-      try { Stop-Transcript | Out-Null } catch {}
-      exit 0
+    if (-not $AutoConfirm) {
+      $confirm = (Read-Host '  Type ERASE to start (anything else cancels)').Trim()
+      if ($confirm -cne 'ERASE') {
+        Write-Warn 'Cancelled by user. Nothing was changed.'
+        try { Stop-Transcript | Out-Null } catch {}
+        exit 0
+      }
+    } else {
+      Write-Ok 'Confirmed via GUI (-AutoConfirm).'
     }
   } elseif ($TestMode) {
     Write-Ok "TEST MODE: Skipping ERASE prompt (using virtual $TestDiskSizeGB GB .vdi)."
@@ -971,7 +993,11 @@ if ($TestMode) {
   Write-Host "  Test disk: $TestVdi" -ForegroundColor White
   Write-Host "  Log file : $LogFile" -ForegroundColor Gray
 
-  $bootVerify = (Read-Host '  Test-boot the installed .vdi in a fresh UEFI VM (no ISO)? [Y/n]').Trim()
+  if (-not $NoPause) {
+    $bootVerify = (Read-Host '  Test-boot the installed .vdi in a fresh UEFI VM (no ISO)? [Y/n]').Trim()
+  } else {
+    $bootVerify = 'n'
+  }
   if (($bootVerify -eq '' -or $bootVerify -match '^(y|yes)$') -and (Test-Path $TestVdi)) {
     $ErrorActionPreference = 'Continue'
     [void](Remove-VmSafely -name $VerifyName -dir $VerifyDir -DetachPort0)
@@ -999,15 +1025,19 @@ if ($TestMode) {
     $ErrorActionPreference = 'Stop'
   }
 
-  $del = (Read-Host '  Delete the test VDI file now? [y/N]').Trim()
-  if ($del -match '^(y|yes)$') {
-    $ErrorActionPreference = 'Continue'
-    & $VbmPath closemedium disk $TestVdi --delete 2>$null | Out-Null
-    $ErrorActionPreference = 'Stop'
-    Remove-Item $TestVdi -Force -ErrorAction SilentlyContinue
-    Write-Ok 'Test VDI deleted.'
+  if (-not $NoPause) {
+    $del = (Read-Host '  Delete the test VDI file now? [y/N]').Trim()
+    if ($del -match '^(y|yes)$') {
+      $ErrorActionPreference = 'Continue'
+      & $VbmPath closemedium disk $TestVdi --delete 2>$null | Out-Null
+      $ErrorActionPreference = 'Stop'
+      Remove-Item $TestVdi -Force -ErrorAction SilentlyContinue
+      Write-Ok 'Test VDI deleted.'
+    } else {
+      Write-Ok "Kept $TestVdi for future boot checks."
+    }
   } else {
-    Write-Ok "Kept $TestVdi for future boot checks."
+    Write-Ok "Kept $TestVdi for GUI boot verification."
   }
 } else {
   if ($disabledAutomount) {
@@ -1050,5 +1080,7 @@ if ($TestMode) {
   }
 }
 try { Stop-Transcript | Out-Null } catch {}
-Write-Host ''
-Read-Host 'Press Enter to close'
+if (-not $NoPause) {
+  Write-Host ''
+  Read-Host 'Press Enter to close'
+}

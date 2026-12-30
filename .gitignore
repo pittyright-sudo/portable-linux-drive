@@ -3,5 +3,8 @@
 *.vmdk
 *.log
 *.zip
+*.exe
 resume.json
 fixiso/
+gui/src-tauri/target/
+gui/src-tauri/gen/
