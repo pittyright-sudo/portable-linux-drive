@@ -240,8 +240,14 @@ function appendLog(line, level = "info") {
     setTaskProgress(55, "Waiting for you to finish Linux install in VirtualBox…", true);
   } else if (line.includes("Installer VM closed")) {
     setTaskProgress(100, "Installer VM closed — starting Phase 2…", false);
-  } else if (line.includes("PORTFIX_START")) {
-    setTaskProgress(12, "Alpine booted — loading drivers & network…", true);
+  } else if (line.includes("Booting headless Alpine rescue OS") || line.includes("Still booting headless Alpine")) {
+    setTaskProgress(10, "Booting headless Alpine rescue OS…", true);
+  } else if (line.includes("Alpine rescue OS booted") || line.includes("PORTFIX_START")) {
+    setTaskProgress(18, "Alpine booted — loading drivers & network…", true);
+  } else if (line.includes("Bringing up network")) {
+    setTaskProgress(24, "Bringing up rescue network…", true);
+  } else if (line.includes("Installing Alpine helper tools")) {
+    setTaskProgress(28, "Installing Alpine helper tools…", true);
   } else if (line.includes("Running portable-fix.sh")) {
     setTaskProgress(55, "Mounting drive & configuring portable boot…", true);
   } else if (line.includes("[1/3]")) {
@@ -250,7 +256,7 @@ function appendLog(line, level = "info") {
     setTaskProgress(78, "Updating drivers & rebuilding initramfs…", true);
   } else if (line.includes("[3/3]")) {
     setTaskProgress(92, "Installing UEFI fallback bootloader…", true);
-  } else if (line.includes("PORTFIX_DONE")) {
+  } else if (line.includes("PORTFIX_DONE") || line.includes("Portability fix completed automatically")) {
     setTaskProgress(100, "Portability fix complete!", false);
   }
 }

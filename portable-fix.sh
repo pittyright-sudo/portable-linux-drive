@@ -261,8 +261,17 @@ if [[ -f "$ESP/EFI/systemd/systemd-bootx64.efi" ]]; then
 elif command -v grub-install >/dev/null && [[ -d /boot/grub ]]; then
   grub-install --target=x86_64-efi --efi-directory="$ESP" --removable --no-nvram
   echo "  Installed GRUB fallback."
+elif [[ -f "$ESP/EFI/fedora/shimx64.efi" ]]; then
+  cp -f "$ESP/EFI/fedora/shimx64.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
+  [[ -f "$ESP/EFI/fedora/mmx64.efi" ]] && cp -f "$ESP/EFI/fedora/mmx64.efi" "$ESP/EFI/BOOT/mmx64.efi"
+  [[ -f "$ESP/EFI/fedora/fbx64.efi" ]] && cp -f "$ESP/EFI/fedora/fbx64.efi" "$ESP/EFI/BOOT/fbx64.efi"
+  [[ -f "$ESP/EFI/fedora/grubx64.efi" ]] && cp -f "$ESP/EFI/fedora/grubx64.efi" "$ESP/EFI/BOOT/grubx64.efi"
+  echo "  Installed Fedora signed shim/GRUB UEFI fallback."
+elif [[ -f "$ESP/EFI/fedora/grubx64.efi" ]]; then
+  cp -f "$ESP/EFI/fedora/grubx64.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
+  echo "  Installed Fedora GRUB2 UEFI fallback."
 elif command -v grub2-install >/dev/null && [[ -d /boot/grub2 ]]; then
-  grub2-install --target=x86_64-efi --efi-directory="$ESP" --removable --no-nvram
+  grub2-install --target=x86_64-efi --efi-directory="$ESP" --removable --no-nvram --force
   echo "  Installed GRUB2 fallback."
 elif [[ -f /usr/share/limine/BOOTX64.EFI ]]; then
   cp -f /usr/share/limine/BOOTX64.EFI "$ESP/EFI/BOOT/BOOTX64.EFI"

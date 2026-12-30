@@ -299,7 +299,7 @@ fi
 echo "[..] Installing Alpine helper tools (while USB drive finishes enumerating)..."
 APK_OK=0
 for try in 1 2 3; do
-  if apk add --no-cache bash lsblk util-linux btrfs-progs e2fsprogs dosfstools xfsprogs 2>&1; then
+  if apk add --no-cache --no-progress bash lsblk util-linux btrfs-progs e2fsprogs dosfstools xfsprogs 2>&1; then
     APK_OK=1
     break
   fi
@@ -1145,11 +1145,15 @@ if ($hasAlpine) {
   & $VbmPath storageattach $FixVmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $AlpineIso | Out-Null
   & $VbmPath storageattach $FixVmName --storagectl SATA --port 2 --device 0 --type dvddrive --medium $FixIso | Out-Null
 
-  Write-Info 'Starting headless Alpine rescue VM (streaming live log below)...'
+  Write-Info 'Booting headless Alpine rescue OS (~15-30s)...'
   & $VbmPath startvm $FixVmName --type headless | Out-Null
   if ($LASTEXITCODE -eq 0) {
     $seenLen = 0
-    $deadline = (Get-Date).AddMinutes(10)
+    $lineBuf = ''
+    $started = $false
+    $bootStart = Get-Date
+    $lastBeat = $bootStart
+    $deadline = $bootStart.AddMinutes(10)
     Start-Sleep -Seconds 3
     while ((Get-Date) -lt $deadline) {
       if (Test-Path $SerialLog) {
@@ -1160,15 +1164,38 @@ if ($hasAlpine) {
             $buf = New-Object byte[] ($fs.Length - $seenLen)
             $read = $fs.Read($buf, 0, $buf.Length)
             $seenLen += $read
-            $chunk = [Text.Encoding]::UTF8.GetString($buf, 0, $read)
-            Write-Host $chunk -NoNewline -ForegroundColor DarkGray
+            $lineBuf += [Text.Encoding]::UTF8.GetString($buf, 0, $read)
+            $parts = $lineBuf -split "`n"
+            $lineBuf = $parts[$parts.Length - 1]
+            for ($idx = 0; $idx -lt $parts.Length - 1; $idx++) {
+              $clean = ($parts[$idx] -replace '\x1b\[[0-9;?=]*[A-Za-z]', '' -replace '\x1b[78]', '' -replace '[\x00-\x08\x0B-\x1F]', '').TrimEnd()
+              if (-not $started) {
+                if ($clean -match 'PORTFIX_START') {
+                  $started = $true
+                  Write-Ok 'Alpine rescue OS booted! Running automatic portability fix...'
+                }
+              } elseif ($clean.Trim().Length -gt 0) {
+                Write-Host "  $clean" -ForegroundColor DarkGray
+              }
+            }
           }
           $fs.Close()
         } catch {}
       }
+      if (-not $started -and ((Get-Date) - $lastBeat).TotalSeconds -ge 10) {
+        $lastBeat = Get-Date
+        $secs = [int]($lastBeat - $bootStart).TotalSeconds
+        Write-Info "Still booting headless Alpine rescue OS (${secs}s)..."
+      }
       $fsState = Get-VmState $FixVmName
       if ($fsState -in @('poweroff', 'aborted', 'saved', 'unknown')) { break }
       Start-Sleep -Milliseconds 750
+    }
+    if ($started -and $lineBuf) {
+      $clean = ($lineBuf -replace '\x1b\[[0-9;?=]*[A-Za-z]', '' -replace '\x1b[78]', '' -replace '[\x00-\x08\x0B-\x1F]', '').TrimEnd()
+      if ($clean.Trim().Length -gt 0) {
+        Write-Host "  $clean" -ForegroundColor DarkGray
+      }
     }
     if ((Get-VmState $FixVmName) -eq 'running') {
       Write-Warn 'Headless fix timed out after 10 minutes; powering off VM.'
