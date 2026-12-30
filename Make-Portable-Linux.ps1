@@ -24,7 +24,7 @@ param(
   [switch]$NoPause
 )
 
-$AppVersion = '2.0.1'
+$AppVersion = '2.0.2'
 $ErrorActionPreference = 'Stop'
 $ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Launcher   = Join-Path $ScriptDir 'Make-Portable-Linux.bat'
@@ -255,11 +255,6 @@ function Build-PortfixIso([string]$sourceScript, [string]$outIso) {
 exec > /dev/ttyS0 2>&1
 echo "=== PORTFIX_START ==="
 echo "[..] Waiting for target disk..."
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  [ -b /dev/sda ] && break
-  sleep 1
-done
-echo "[..] Loading filesystem and network modules..."
 if [ ! -d "/lib/modules/$(uname -r)/kernel/fs/btrfs" ]; then
   MODLOOP="$(find /media -maxdepth 3 -name 'modloop*' 2>/dev/null | head -n1)"
   if [ -n "$MODLOOP" ]; then
@@ -270,8 +265,13 @@ if [ ! -d "/lib/modules/$(uname -r)/kernel/fs/btrfs" ]; then
     depmod -a 2>/dev/null || true
   fi
 fi
-for m in btrfs ext4 xfs f2fs vfat fat nls_cp437 nls_iso8859_1 dm_crypt af_packet e1000 e1000e virtio_net; do
+echo "[..] Loading storage, USB, filesystem, and network modules..."
+for m in xhci_hcd xhci_pci ehci_hcd ehci_pci ohci_hcd usb_storage uas sd_mod scsi_mod btrfs ext4 xfs f2fs vfat fat nls_cp437 nls_iso8859_1 dm_crypt af_packet e1000 e1000e virtio_net; do
   modprobe "$m" 2>/dev/null || true
+done
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  [ -b /dev/sda ] && break
+  sleep 1
 done
 echo "[..] Bringing up network..."
 NETIF=""
@@ -440,6 +440,77 @@ function Select-IsoFile {
     return $dlg.FileName
   }
   return $null
+}
+
+function Find-VBoxUsbDevice([int]$diskNumber) {
+  try {
+    $dd = Get-CimInstance Win32_DiskDrive -Filter "Index=$diskNumber" -ErrorAction SilentlyContinue
+    if (-not $dd -or -not $dd.PNPDeviceID) { return $null }
+    $parent = (Get-PnpDeviceProperty -InstanceId $dd.PNPDeviceID -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue).Data
+    if (-not $parent -or ($parent -notmatch 'VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})')) { return $null }
+    $vid = $Matches[1].ToLower()
+    $pidHex = $Matches[2].ToLower()
+    $pnpSerial = if ($parent -match '\\([^\\]+)$') { $Matches[1].Trim() } else { '' }
+
+    $raw = (& $VbmPath list usbhost 2>$null) -join "`n"
+    $blocks = $raw -split "(?m)^UUID:\s+" | Select-Object -Skip 1
+    $matches = @()
+    foreach ($b in $blocks) {
+      $uuid = ($b -split "`r?`n")[0].Trim()
+      $bVid = if ($b -match 'VendorId:\s+0x([0-9a-fA-F]{4})') { $Matches[1].ToLower() } else { '' }
+      $bPid = if ($b -match 'ProductId:\s+0x([0-9a-fA-F]{4})') { $Matches[1].ToLower() } else { '' }
+      $bSer = if ($b -match 'SerialNumber:\s+(.+)') { $Matches[1].Trim() } else { '' }
+      $bProd = if ($b -match 'Product:\s+(.+)') { $Matches[1].Trim() } else { '' }
+      if ($bVid -eq $vid -and $bPid -eq $pidHex) {
+        $matches += [pscustomobject]@{
+          Uuid = $uuid; Vid = $vid; Pid = $pidHex; Serial = $bSer; Product = $bProd; ParentPnp = $parent
+        }
+      }
+    }
+    if ($matches.Count -eq 0) { return $null }
+    if ($matches.Count -gt 1 -and $pnpSerial) {
+      $exact = $matches | Where-Object { $_.Serial -and ($pnpSerial -like "*$($_.Serial)*" -or $_.Serial -like "*$pnpSerial*") } | Select-Object -First 1
+      if ($exact) { return $exact }
+    }
+    return $matches[0]
+  } catch {
+    return $null
+  }
+}
+
+function Attach-UsbToRunningVm([string]$vmName, $usbInfo) {
+  # Trigger a 2s software USB reconnect so VirtualBox's VBoxUSBMon usbfilter captures the Busy USB drive
+  if ($usbInfo.ParentPnp) {
+    Write-Info "Reconnecting $($usbInfo.Product) so VirtualBox captures it cleanly..."
+    Disable-PnpDevice -InstanceId $usbInfo.ParentPnp -Confirm:$false -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    Enable-PnpDevice -InstanceId $usbInfo.ParentPnp -Confirm:$false -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+  }
+  for ($try = 0; $try -lt 8; $try++) {
+    $raw = (& $VbmPath list usbhost 2>$null) -join "`n"
+    $blocks = $raw -split "(?m)^UUID:\s+" | Select-Object -Skip 1
+    $targetUuid = $null
+    foreach ($b in $blocks) {
+      $uuid = ($b -split "`r?`n")[0].Trim()
+      $bVid = if ($b -match 'VendorId:\s+0x([0-9a-fA-F]{4})') { $Matches[1].ToLower() } else { '' }
+      $bPid = if ($b -match 'ProductId:\s+0x([0-9a-fA-F]{4})') { $Matches[1].ToLower() } else { '' }
+      $bSer = if ($b -match 'SerialNumber:\s+(.+)') { $Matches[1].Trim() } else { '' }
+      $bState = if ($b -match 'Current State:\s+(.+)') { $Matches[1].Trim() } else { '' }
+      if ($bVid -eq $usbInfo.Vid -and $bPid -eq $usbInfo.Pid) {
+        if ($usbInfo.Serial -and $bSer -and $bSer -ne $usbInfo.Serial) { continue }
+        if ($bState -eq 'Captured') { return $true }
+        $targetUuid = $uuid
+        break
+      }
+    }
+    if ($targetUuid) {
+      & $VbmPath controlvm $vmName usbattach $targetUuid 2>$null | Out-Null
+      if ($LASTEXITCODE -eq 0) { return $true }
+    }
+    Start-Sleep -Seconds 1
+  }
+  return $false
 }
 
 function Get-VmResources {
@@ -684,7 +755,7 @@ if (-not $TestMode -and $TargetDisk.Number -ge 0) {
         $SkipDrivers = $true
         Write-Info 'Auto-enabling --skip-drivers to reduce writes and prevent flash-drive I/O errors.'
       }
-      Write-Info 'Using unbuffered VirtualBox SATA I/O (--hostiocache off) to prevent flash-drive write bursts.'
+      Write-Info 'Will use VirtualBox USB 3.0 passthrough so Windows cannot interfere with disk writes.'
     }
   } catch {}
 }
@@ -747,6 +818,8 @@ if (-not (Test-Path $VbmPath)) {
 # Step 5: Build helper ISO, fetch Alpine rescue ISO & prepare target disk
 $disabledAutomount = $false
 $diskSetOffline    = $false
+$useUsbPassthrough = $false
+$usbTarget         = $null
 Write-Step 5 $totalSteps 'Preparing helper disc, Alpine rescue ISO, and target disk'
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 # Clean up any leftover temp VMs/DVD locks from a previous interrupted run
@@ -800,17 +873,34 @@ if ($TestMode) {
       Clear-Disk -Number $verifyDisk.Number -RemoveData -RemoveOEM -Confirm:$false
     }
   }
-  try {
-    Set-Disk -Number $verifyDisk.Number -IsOffline $true -ErrorAction Stop
-    $diskSetOffline = $true
-    Write-Ok "Disk $($verifyDisk.Number) set offline for exclusive VM access."
-  } catch {
-    $isRemovableFlash = $true
-    Write-Warn "Removable flash drive cannot be set offline in Windows ($($_.Exception.Message.Trim()))."
-    Write-Info 'Temporarily disabling Windows automount (mountvol /N) — please do not plug/unplug other USB drives until Step 8 finishes.'
-    & mountvol /N 2>$null | Out-Null
-    $disabledAutomount = $true
-    Write-Ok "Disk $($verifyDisk.Number) ready for VM access (automount paused)."
+
+  if ($isRemovableFlash) {
+    $usbTarget = Find-VBoxUsbDevice -diskNumber $verifyDisk.Number
+    if ($usbTarget) {
+      $useUsbPassthrough = $true
+      Write-Ok "Matched USB device for direct passthrough: $($usbTarget.Product) (VID:$($usbTarget.Vid) PID:$($usbTarget.Pid))."
+    }
+  }
+
+  if (-not $useUsbPassthrough) {
+    try {
+      Set-Disk -Number $verifyDisk.Number -IsOffline $true -ErrorAction Stop
+      $diskSetOffline = $true
+      Write-Ok "Disk $($verifyDisk.Number) set offline for exclusive VM access."
+    } catch {
+      $isRemovableFlash = $true
+      $usbTarget = Find-VBoxUsbDevice -diskNumber $verifyDisk.Number
+      if ($usbTarget) {
+        $useUsbPassthrough = $true
+        Write-Ok "Removable drive switched to direct USB 3.0 passthrough: $($usbTarget.Product) (VID:$($usbTarget.Vid) PID:$($usbTarget.Pid))."
+      } else {
+        Write-Warn "Removable flash drive cannot be set offline in Windows ($($_.Exception.Message.Trim()))."
+        Write-Info 'Temporarily disabling Windows automount (mountvol /N) — please do not plug/unplug other USB drives until Step 8 finishes.'
+        & mountvol /N 2>$null | Out-Null
+        $disabledAutomount = $true
+        Write-Ok "Disk $($verifyDisk.Number) ready for VM access (automount paused)."
+      }
+    }
   }
 }
 
@@ -845,27 +935,40 @@ Write-Info "Allocating installer VM: $($res.RamMB) MB RAM, $($res.Cpus) CPU(s), 
 & $VbmPath modifyvm $VmName --firmware efi --memory $($res.RamMB) --cpus $($res.Cpus) --ioapic on `
   --graphicscontroller vmsvga --vram $($res.VramMB) --nic1 nat --audio-enabled off `
   --usb-xhci on --mouse usbtablet --boot1 dvd --boot2 disk --boot3 none --boot4 none | Out-Null
-if ($TestMode) {
-  $diskMedium = $TestVdi
+& $VbmPath storagectl $VmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache on | Out-Null
+if ($useUsbPassthrough) {
+  $ufArgs = @('usbfilter', 'add', '0', '--target', $VmName, '--name', 'TargetUSB', '--vendorid', $usbTarget.Vid, '--productid', $usbTarget.Pid)
+  if ($usbTarget.Serial) { $ufArgs += @('--serialnumber', $usbTarget.Serial) }
+  & $VbmPath @ufArgs | Out-Null
 } else {
-  $diskMedium = "$VmDir\ssd-raw.vmdk"
-  $ErrorActionPreference = 'Continue'
-  & $VbmPath closemedium disk $diskMedium --delete 2>$null | Out-Null
-  $ErrorActionPreference = 'Stop'
-  if (Test-Path $diskMedium) { Remove-Item $diskMedium -Force }
-  & $VbmPath createmedium disk --filename $diskMedium --format VMDK --variant RawDisk `
-    --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'Failed to create raw disk pointer for VirtualBox.' }
+  if ($TestMode) {
+    $diskMedium = $TestVdi
+  } else {
+    $diskMedium = "$VmDir\ssd-raw.vmdk"
+    $ErrorActionPreference = 'Continue'
+    & $VbmPath closemedium disk $diskMedium --delete 2>$null | Out-Null
+    $ErrorActionPreference = 'Stop'
+    if (Test-Path $diskMedium) { Remove-Item $diskMedium -Force }
+    & $VbmPath createmedium disk --filename $diskMedium --format VMDK --variant RawDisk `
+      --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to create raw disk pointer for VirtualBox.' }
+  }
+  & $VbmPath storageattach $VmName --storagectl SATA --port 0 --device 0 --type hdd --medium $diskMedium | Out-Null
 }
-
-$hostIoCache = if ($isRemovableFlash) { 'off' } else { 'on' }
-& $VbmPath storagectl $VmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache $hostIoCache | Out-Null
-& $VbmPath storageattach $VmName --storagectl SATA --port 0 --device 0 --type hdd --medium $diskMedium | Out-Null
 & $VbmPath storageattach $VmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $IsoPath | Out-Null
 & $VbmPath storageattach $VmName --storagectl SATA --port 2 --device 0 --type dvddrive --medium $FixIso | Out-Null
 
 & $VbmPath startvm $VmName --type gui | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Failed to start VirtualBox VM.' }
+if ($useUsbPassthrough) {
+  Start-Sleep -Seconds 2
+  $attached = Attach-UsbToRunningVm -vmName $VmName -usbInfo $usbTarget
+  if ($attached) {
+    Write-Ok "Attached USB device ($($usbTarget.Product)) directly to VM via USB 3.0 passthrough."
+  } else {
+    Write-Warn "USB filter active for $($usbTarget.Product). If not visible in Linux, unplug and replug the USB drive once."
+  }
+}
 Write-Ok "VM running ($($res.RamMB) MB RAM, $($res.Cpus) CPU(s), $($res.VramMB) MB VRAM, UEFI mode)."
 
 Write-Host ''
@@ -911,30 +1014,38 @@ if ($hasAlpine) {
   $fixDisk = if ($TestMode) { $TestVdi } else { "$FixVmDir\ssd-raw.vmdk" }
   & $VbmPath createvm --name $FixVmName --ostype Linux_64 --register | Out-Null
   & $VbmPath modifyvm $FixVmName --firmware efi --memory $($fixRes.FixRamMB) --cpus $($fixRes.FixCpus) --ioapic on `
-    --graphicscontroller vmsvga --vram 16 --nic1 nat --nictype1 virtio --audio-enabled off `
+    --graphicscontroller vmsvga --vram 16 --nic1 nat --nictype1 virtio --usb-xhci on --audio-enabled off `
     --boot1 dvd --boot2 none --boot3 none --boot4 none `
     --uart1 0x3F8 4 --uartmode1 file $SerialLog | Out-Null
 
-  if (-not $TestMode) {
-    $ErrorActionPreference = 'Continue'
-    & $VbmPath closemedium disk $fixDisk --delete 2>$null | Out-Null
-    if (Test-Path $fixDisk) { Remove-Item $fixDisk -Force }
-    & $VbmPath createmedium disk --filename $fixDisk --format VMDK --variant RawDisk `
-      --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      Write-Warn 'Could not attach raw disk to headless fix VM.'
+  & $VbmPath storagectl $FixVmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache on | Out-Null
+  if ($useUsbPassthrough) {
+    $ufArgs = @('usbfilter', 'add', '0', '--target', $FixVmName, '--name', 'TargetUSB', '--vendorid', $usbTarget.Vid, '--productid', $usbTarget.Pid)
+    if ($usbTarget.Serial) { $ufArgs += @('--serialnumber', $usbTarget.Serial) }
+    & $VbmPath @ufArgs | Out-Null
+  } else {
+    if (-not $TestMode) {
+      $ErrorActionPreference = 'Continue'
+      & $VbmPath closemedium disk $fixDisk --delete 2>$null | Out-Null
+      if (Test-Path $fixDisk) { Remove-Item $fixDisk -Force }
+      & $VbmPath createmedium disk --filename $fixDisk --format VMDK --variant RawDisk `
+        --property "RawDrive=\\.\PhysicalDrive$($verifyDisk.Number)" | Out-Null
+      if ($LASTEXITCODE -ne 0) {
+        Write-Warn 'Could not attach raw disk to headless fix VM.'
+      }
     }
+    & $VbmPath storageattach $FixVmName --storagectl SATA --port 0 --device 0 --type hdd --medium $fixDisk | Out-Null
   }
-
-  $hostIoCache = if ($isRemovableFlash) { 'off' } else { 'on' }
-  & $VbmPath storagectl $FixVmName --name SATA --add sata --controller IntelAhci --portcount 3 --hostiocache $hostIoCache | Out-Null
-  & $VbmPath storageattach $FixVmName --storagectl SATA --port 0 --device 0 --type hdd --medium $fixDisk | Out-Null
   & $VbmPath storageattach $FixVmName --storagectl SATA --port 1 --device 0 --type dvddrive --medium $AlpineIso | Out-Null
   & $VbmPath storageattach $FixVmName --storagectl SATA --port 2 --device 0 --type dvddrive --medium $FixIso | Out-Null
 
   Write-Info 'Starting headless Alpine rescue VM (streaming live log below)...'
   & $VbmPath startvm $FixVmName --type headless | Out-Null
   if ($LASTEXITCODE -eq 0) {
+    if ($useUsbPassthrough) {
+      Start-Sleep -Seconds 2
+      [void](Attach-UsbToRunningVm -vmName $FixVmName -usbInfo $usbTarget)
+    }
     $seenLen = 0
     $deadline = (Get-Date).AddMinutes(10)
     Start-Sleep -Seconds 3

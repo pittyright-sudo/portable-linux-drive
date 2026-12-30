@@ -6,7 +6,7 @@ A standalone Windows desktop app (`.exe`) that turns an external SSD or USB driv
 > Your main Windows drive is hidden from the app and never attached to the installer VM, so you cannot accidentally erase Windows.
 
 ## Download
-Grab the latest standalone **`PortableLinuxBuilder-v2.0.1.exe`** from [**Releases**](https://github.com/pittyright-sudo/portable-linux-drive/releases/latest) — just double-click to run (no installation or extra files needed).
+Grab the latest standalone **`PortableLinuxBuilder-v2.0.2.exe`** from [**Releases**](https://github.com/pittyright-sudo/portable-linux-drive/releases/latest) — just double-click to run (no installation or extra files needed).
 
 ## What Is Going to Happen?
 1. **Pick your drive & Linux file** — Select your removable USB/SSD drive from the dropdown, then click **Browse** to pick your Linux `.iso` file (automatic SHA256 verification included).
@@ -22,7 +22,7 @@ Grab the latest standalone **`PortableLinuxBuilder-v2.0.1.exe`** from [**Release
 - **3 Built-in Modes:** **Full Build**, **Fix-Only (Phase 2)** (re-run the portability fix without reinstalling), and **Safe Test Mode** (uses a temporary virtual `.vdi` + one-click **Test-Boot in UEFI VM**).
 - **Wrong-drive guardrails:** Lists non-system drives with `[USB SSD]`, `[USB Flash]`, `[NOT USB!]`, and `[HAS WINDOWS!]` badges plus serial number confirmation.
 - **Adaptive VM resources:** Checks your PC's total RAM, currently free RAM, and CPU cores so it works smoothly on both 4–8 GB laptops and 32 GB+ desktops.
-- **Removable USB flash drive support:** Automatically pauses Windows automount (`mountvol /N` → guaranteed `mountvol /E` restore), uses unbuffered SATA I/O (`--hostiocache off`), mounts `/tmp` in RAM (`tmpfs`), and auto-enables `--skip-drivers` on slow thumb drives to prevent I/O errors.
+- **Removable USB flash drive support:** Automatically switches removable USB thumb drives to **direct VirtualBox USB 3.0 (`xHCI`) passthrough** (with automatic software PnP capture so Windows cannot lock partitions during Fedora/Ubuntu/CachyOS installs), mounts `/tmp` in RAM (`tmpfs`), and auto-enables `--skip-drivers` on slow thumb drives.
 - **Fast native SHA256 verification:** Automatically checks `.sha256`, `.sha256sum`, or `SHA256SUMS` next to your ISO before wiping anything.
 - **Zero-terminal Phase 2 auto-fix:** Boots a headless **Alpine Linux `standard`** rescue VM (`localhost.apkovl.tar.gz`) that supports Arch/CachyOS (`@`, `mkinitcpio`, `limine-mkinitcpio`, `systemd-boot`), Fedora/Nobara (`root` + separate `/boot`, `dracut`, `GRUB2`), and Ubuntu/Debian (`@rootfs`, `update-initramfs`, `GRUB`).
 - **Live Output & Logging:** Color-coded live log console with **Copy Log** and **Open Log Folder** (`%TEMP%\PortableLinuxBuilder\run.log` & `portfix-serial.log`).
@@ -38,9 +38,9 @@ Grab the latest standalone **`PortableLinuxBuilder-v2.0.1.exe`** from [**Release
 
 ## Step-by-Step Guide
 
-1. **Download** `PortableLinuxBuilder-v2.0.1.exe` from [**Releases**](https://github.com/pittyright-sudo/portable-linux-drive/releases/latest).
+1. **Download** `PortableLinuxBuilder-v2.0.2.exe` from [**Releases**](https://github.com/pittyright-sudo/portable-linux-drive/releases/latest).
 2. **Plug in your USB drive.**
-3. **Launch the app:** Double-click **`PortableLinuxBuilder-v2.0.1.exe`** and click **Yes** when Windows asks for Administrator permission.
+3. **Launch the app:** Double-click **`PortableLinuxBuilder-v2.0.2.exe`** and click **Yes** when Windows asks for Administrator permission.
 4. **Pick your USB drive** in Card 1 and click **Browse** in Card 2 to pick your `.iso` file.
 5. **Click Start Build**, verify the drive details in the popup, type **`ERASE`** (all caps), and click **Erase & Start Build**.
 6. **Install Linux in the VirtualBox window:**
