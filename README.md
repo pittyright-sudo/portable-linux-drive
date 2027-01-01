@@ -39,7 +39,7 @@ Grab the latest standalone **`PortableLinuxBuilder-v2.0.4.exe`** from [**Release
 ## Step-by-Step Guide
 
 1. **Download** `PortableLinuxBuilder-v2.0.4.exe` from [**Releases**](https://github.com/pittyright-sudo/portable-linux-drive/releases/latest).
-2. **Plug in your USB drive** into a **USB 3.0/3.2 port** (usually blue, red, or USB-C) to avoid slow speeds or write errors.
+2. **Plug in your USB drive (external ssd or flash drive)** into a **USB 3.0/3.2 port** (usually blue, red, or USB-C) to avoid slow speeds or write errors.
 3. **Launch the app:** Double-click **`PortableLinuxBuilder-v2.0.4.exe`** and click **Yes** when Windows asks for Administrator permission.
 4. **Pick your USB drive** in Card 1 and click **Browse** in Card 2 to pick your `.iso` file.
 5. **Click Start Build**, verify the drive details in the popup, type **`ERASE`** (all caps), and click **Erase & Start Build**.
