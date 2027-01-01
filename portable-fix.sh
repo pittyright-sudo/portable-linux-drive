@@ -264,7 +264,6 @@ elif command -v grub-install >/dev/null && [[ -d /boot/grub ]]; then
 elif [[ -f "$ESP/EFI/fedora/shimx64.efi" ]]; then
   cp -f "$ESP/EFI/fedora/shimx64.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
   [[ -f "$ESP/EFI/fedora/mmx64.efi" ]] && cp -f "$ESP/EFI/fedora/mmx64.efi" "$ESP/EFI/BOOT/mmx64.efi"
-  [[ -f "$ESP/EFI/fedora/fbx64.efi" ]] && cp -f "$ESP/EFI/fedora/fbx64.efi" "$ESP/EFI/BOOT/fbx64.efi"
   [[ -f "$ESP/EFI/fedora/grubx64.efi" ]] && cp -f "$ESP/EFI/fedora/grubx64.efi" "$ESP/EFI/BOOT/grubx64.efi"
   echo "  Installed Fedora signed shim/GRUB UEFI fallback."
 elif [[ -f "$ESP/EFI/fedora/grubx64.efi" ]]; then
@@ -287,6 +286,11 @@ elif [[ -f "$ESP/EFI/BOOT/BOOTX64.EFI" ]]; then
   echo "  Fallback loader already exists."
 else
   echo "  WARNING: Unknown bootloader - verify $ESP/EFI/BOOT/BOOTX64.EFI manually."
+fi
+
+if [[ -f "$ESP/EFI/BOOT/fbx64.efi" || -f "$ESP/EFI/BOOT/fbia32.efi" ]]; then
+  rm -f "$ESP/EFI/BOOT/fbx64.efi" "$ESP/EFI/BOOT/fbia32.efi"
+  echo "  Removed fbx64.efi/fbia32.efi from \\EFI\\BOOT (prevents UEFI Reset System reboot loop)."
 fi
 
 ls -lh "$ESP/EFI/BOOT/"

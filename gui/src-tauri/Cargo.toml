@@ -1,6 +1,6 @@
 [package]
 name = "portable-linux-builder"
-version = "2.0.3"
+version = "2.0.4"
 description = "Create a plug-and-play UEFI bootable portable Linux USB/SSD drive from Windows"
 authors = ["pittyright-sudo"]
 edition = "2021"

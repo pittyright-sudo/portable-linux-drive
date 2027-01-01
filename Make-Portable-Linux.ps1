@@ -24,7 +24,7 @@ param(
   [switch]$NoPause
 )
 
-$AppVersion = '2.0.3'
+$AppVersion = '2.0.4'
 $ErrorActionPreference = 'Stop'
 $ScriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Launcher   = Join-Path $ScriptDir 'Make-Portable-Linux.bat'
